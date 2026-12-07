@@ -16,6 +16,7 @@
 #include "process.h"
 #include "apps.h"
 #include "heartbeat.h"
+#include "hook.h"
 #include "log.h"
 #include "utils.h"
 
@@ -465,6 +466,7 @@ void process_restart(int app_index)
                 app->circuit_state = 1; // OPEN
                 LOGE("Circuit OPEN for %s after %d failures in %ds window",
                      app->name, app->failure_count, app->circuit_breaker_window);
+                hook_trigger(app_index, HOOK_EVENT_CIRCUIT_OPEN);
                 return; // Don't restart
             }
         }
@@ -523,6 +525,7 @@ void process_restart(int app_index)
                     app->cooldown_end_time = now + app->cooldown_period;
                     LOGN("Cooldown started for %s (count: %d, period: %ds)",
                          app->name, app->cooldown_count, app->cooldown_period);
+                    hook_trigger(app_index, HOOK_EVENT_COOLDOWN_START);
                 }
 
                 // Check if cooldown period expired
@@ -560,6 +563,7 @@ void process_restart(int app_index)
         // Use heartbeat module to update heartbeat time
         heartbeat_update_time(app_index);
         LOGI("Process %s restarted successfully", app->name);
+        hook_trigger(app_index, HOOK_EVENT_APP_RESTART);
 
         // Reset circuit-breaker on success
         if(app->circuit_breaker_threshold > 0)

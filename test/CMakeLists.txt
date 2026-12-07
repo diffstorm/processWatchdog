@@ -8,6 +8,7 @@ add_executable(unit_tests
     ../src/config.c
     ../src/filecmd.c
     ../src/heartbeat.c
+    ../src/hook.c
     ../src/ini.c
     ../src/log.c
     ../src/process.c
@@ -22,6 +23,7 @@ target_link_libraries(
     PRIVATE 
     GTest::GTest 
     GTest::Main
+    Threads::Threads
 )
 
 include(GoogleTest)

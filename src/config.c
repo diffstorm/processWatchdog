@@ -45,6 +45,26 @@ static time_t config_get_file_modified_time(const char *path)
     return attr.st_mtime;
 }
 
+static int config_parse_hook(char (*hooks)[MAX_APP_CMD_LENGTH], const char *name,
+                             const char *value, const char *scope)
+{
+    hook_event_t ev = hook_event_from_key(name);
+
+    if(ev == HOOK_EVENT_COUNT)
+    {
+        return -1; // Not a hook key
+    }
+
+    if(strlen(value) >= MAX_APP_CMD_LENGTH)
+    {
+        LOGE("Invalid hook %s for %s - longer than %d characters", name, scope, MAX_APP_CMD_LENGTH);
+        return 0; // Error
+    }
+
+    snprintf(hooks[ev], MAX_APP_CMD_LENGTH, "%s", value);
+    return 1; // Parsed
+}
+
 static int config_ini_handler(void *user, const char *section, const char *name, const char *value)
 {
     // Extract apps and state from user data
@@ -217,6 +237,18 @@ static int config_ini_handler(void *user, const char *section, const char *name,
                 }
             }
         }
+        else if(strcmp(name, "hook_timeout") == 0)
+        {
+            if(!parse_int(value, 1, 3600, &state->hook_timeout))
+            {
+                LOGE("Invalid hook_timeout: %s", value);
+                return 0;
+            }
+        }
+        else if(config_parse_hook(state->hooks, name, value, "global") == 0)
+        {
+            return 0;
+        }
     }
     else if(index != -1)      // This is an app section we are tracking
     {
@@ -335,6 +367,10 @@ static int config_ini_handler(void *user, const char *section, const char *name,
 
             snprintf(apps[index].cmd, MAX_APP_CMD_LENGTH, "%s", value);
         }
+        else if(config_parse_hook(apps[index].hooks, name, value, apps[index].name) == 0)
+        {
+            return 0;
+        }
     }
 
     return 1;
@@ -371,6 +407,8 @@ int config_parse_file(const char *ini_path, Application_t *apps, int max_apps, A
     state->uptime = get_uptime();
     state->udp_port = UDP_PORT;
     state->periodic_reboot = REBOOT_MODE_DISABLED;
+    state->hook_timeout = HOOK_DEFAULT_TIMEOUT;
+    memset(state->hooks, 0, sizeof(state->hooks));
     LOGD("Reading ini file %s", ini_path);
     // Prepare user data for the handler
     void *user_data[2] = { apps, state };

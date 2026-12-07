@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Event Hooks**: Run custom scripts asynchronously on lifecycle and heartbeat events
+  - Global (`[processWatchdog]`) and per-app (`[app:<Name>]`) hook configuration (`on_start`, `on_restart`, `on_crash`, `on_stop`, `on_heartbeat`, `on_first_heartbeat`, `on_heartbeat_timeout`, `on_progress_timeout`, `on_circuit_open`, `on_cooldown_start`)
+  - Executes each hook in a detached throwaway pthread with an isolated child process (`/bin/sh -c`) and configurable `hook_timeout` (default `10`s)
+  - Passes event context via `WATCHDOG_EVENT`, `WATCHDOG_APP`, `WATCHDOG_PID`, `WATCHDOG_RETRY_COUNT`, `WATCHDOG_FAILURE_COUNT`, `WATCHDOG_TIMESTAMP`
+  - Added unit (`HookTest.EventKeyAndNameMapping`) and integration (`-t hooks`) tests
+
 ## [1.4.5] - 2026-08-08
 
 ### Added

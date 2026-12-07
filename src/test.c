@@ -23,6 +23,7 @@
 #include "process.h"
 #include "status.h"
 #include "heartbeat.h"
+#include "hook.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -234,6 +235,121 @@ static int test_heartbeat_timeout(void)
     return pass ? 0 : 1;
 }
 
+/*
+    Event hooks: verifies INI parsing (global + per-app override + hook_timeout validation)
+    and asynchronous throwaway-thread execution with WATCHDOG_* environment variables.
+*/
+static int test_hooks(void)
+{
+    const char *ini_path = "test_pw_hooks.ini";
+    const char *out_path = "test_pw_hook.out";
+    remove(out_path);
+
+    FILE *f = fopen(ini_path, "w");
+    if(!f)
+    {
+        printf("hooks: could not create temp ini\n");
+        return 1;
+    }
+
+    fprintf(f,
+            "[processWatchdog]\n"
+            "udp_port = 12345\n"
+            "hook_timeout = 5\n"
+            "on_crash = echo global_crash\n"
+            "\n"
+            "[app:HookApp]\n"
+            "start_delay = 1\n"
+            "heartbeat_delay = 10\n"
+            "heartbeat_interval = 10\n"
+            "on_crash = printf '%%s:%%s:%%s' \"$WATCHDOG_EVENT\" \"$WATCHDOG_APP\" \"$WATCHDOG_PID\" > %s\n"
+            "on_heartbeat = false\n"
+            "cmd = /bin/true\n",
+            out_path);
+    fclose(f);
+
+    Application_t *apps = apps_get_array();
+    AppState_t *state = apps_get_state();
+    int rc = config_parse_file(ini_path, apps, MAX_APPS, state);
+    remove(ini_path);
+
+    if(rc != 0)
+    {
+        printf("hooks: config_parse_file failed\n");
+        return 1;
+    }
+
+    int pass = 1;
+
+    if(state->hook_timeout != 5)
+    {
+        printf("hooks: expected hook_timeout=5, got %d\n", state->hook_timeout);
+        pass = 0;
+    }
+
+    if(0 != strcmp(state->hooks[HOOK_EVENT_APP_CRASH], "echo global_crash"))
+    {
+        printf("hooks: global on_crash mismatch: '%s'\n", state->hooks[HOOK_EVENT_APP_CRASH]);
+        pass = 0;
+    }
+
+    // Invalid hook_timeout must be rejected
+    FILE *bad = fopen(ini_path, "w");
+    if(bad)
+    {
+        fprintf(bad, "[processWatchdog]\nudp_port = 12345\nhook_timeout = 0\n\n[app:A]\ncmd = /bin/true\n");
+        fclose(bad);
+        Application_t tmp_apps[MAX_APPS];
+        AppState_t tmp_state = {0};
+        if(config_parse_file(ini_path, tmp_apps, MAX_APPS, &tmp_state) == 0)
+        {
+            printf("hooks: invalid hook_timeout=0 was NOT rejected\n");
+            pass = 0;
+        }
+        remove(ini_path);
+    }
+
+    // Trigger per-app on_crash hook and a failing on_heartbeat hook (must not crash watchdog)
+    apps[0].pid = 4242;
+    hook_trigger(0, HOOK_EVENT_APP_CRASH);
+    hook_trigger(0, HOOK_EVENT_HEARTBEAT);
+
+    // Wait up to 2 seconds for throwaway threads to finish
+    for(int attempt = 0; attempt < 40; attempt++)
+    {
+        if(f_exist(out_path) && hook_active_count() == 0)
+        {
+            break;
+        }
+        usleep(50000);
+    }
+
+    char buf[128] = {0};
+    FILE *out = fopen(out_path, "r");
+    if(!out)
+    {
+        printf("hooks: hook output file was not created\n");
+        pass = 0;
+    }
+    else
+    {
+        size_t n = fread(buf, 1, sizeof(buf) - 1, out);
+        buf[n] = '\0';
+        fclose(out);
+
+        if(0 != strcmp(buf, "crash:HookApp:4242"))
+        {
+            printf("hooks: unexpected hook output '%s' (want 'crash:HookApp:4242')\n", buf);
+            pass = 0;
+        }
+    }
+
+    remove(out_path);
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t));
+    return pass ? 0 : 1;
+}
+
 // --- Supervisor fixtures: exit with a specific code (manual use; not part of `-t all`) ---
 
 static void test_exit_normal(void)  { printf("Exit normal\n");  exit(EXIT_NORMALLY); }
@@ -249,6 +365,7 @@ static const struct { const char *name; test_fn_t fn; } integration_tests[] =
     { "config_parse",      test_config_parse },
     { "status_json",       test_status_json },
     { "heartbeat_timeout", test_heartbeat_timeout },
+    { "hooks",             test_hooks },
 };
 
 // Runs one integration test by name; prints PASS/FAIL. Returns 0 pass / 1 fail / -1 not found.

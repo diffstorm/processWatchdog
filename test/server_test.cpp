@@ -2,6 +2,7 @@
 
 extern "C" {
 #include "cmd.h"
+#include "hook.h"
 #include "process.h"
 #include "status.h"
 #include "utils.h"
@@ -112,4 +113,30 @@ TEST(StatusTest, ExtractField)
     EXPECT_EQ(status_extract_field(json, "ack_required", v, sizeof(v)), 0);
     EXPECT_STREQ(v, "false");
     EXPECT_EQ(status_extract_field(json, "missing", v, sizeof(v)), -1);
+}
+
+// --- Hook event mapping ---
+
+TEST(HookTest, EventKeyAndNameMapping)
+{
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_APP_START), "on_start");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_APP_RESTART), "on_restart");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_APP_CRASH), "on_crash");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_APP_STOP), "on_stop");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_HEARTBEAT), "on_heartbeat");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_FIRST_HEARTBEAT), "on_first_heartbeat");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_HEARTBEAT_TIMEOUT), "on_heartbeat_timeout");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_PROGRESS_TIMEOUT), "on_progress_timeout");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_CIRCUIT_OPEN), "on_circuit_open");
+    EXPECT_STREQ(hook_event_key(HOOK_EVENT_COOLDOWN_START), "on_cooldown_start");
+
+    EXPECT_STREQ(hook_event_name(HOOK_EVENT_APP_CRASH), "crash");
+    EXPECT_STREQ(hook_event_name(HOOK_EVENT_HEARTBEAT), "heartbeat");
+    EXPECT_EQ(hook_event_key(HOOK_EVENT_COUNT), nullptr);
+    EXPECT_STREQ(hook_event_name(HOOK_EVENT_COUNT), "unknown");
+
+    EXPECT_EQ(hook_event_from_key("on_crash"), HOOK_EVENT_APP_CRASH);
+    EXPECT_EQ(hook_event_from_key("on_heartbeat"), HOOK_EVENT_HEARTBEAT);
+    EXPECT_EQ(hook_event_from_key("nonexistent"), HOOK_EVENT_COUNT);
+    EXPECT_EQ(hook_event_from_key(nullptr), HOOK_EVENT_COUNT);
 }

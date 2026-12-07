@@ -989,6 +989,53 @@ Instead of crafting UDP packets, query a running watchdog directly and print the
 ./processWatchdog -i config.ini -s -j     # raw JSON lines (for scripts / jq)
 ```
 
+## Event Hooks
+
+You can attach custom shell commands or scripts to watchdog lifecycle and heartbeat events.
+Hooks can be defined globally under `[processWatchdog]` or per application under `[app:<Name>]` (per-app overrides global).
+
+Every triggered hook runs asynchronously in a **detached throwaway thread** that spawns an isolated child process (`/bin/sh -c`) with a configurable timeout (`hook_timeout`, default `10` seconds), so slow, failing, or crashing user scripts cannot block or affect the watchdog.
+
+### Supported Events
+
+| INI Key | `WATCHDOG_EVENT` | When it triggers |
+| :--- | :--- | :--- |
+| `on_start` | `start` | Application is started initially |
+| `on_restart` | `restart` | Application is restarted successfully |
+| `on_crash` | `crash` | Monitored process exits unexpectedly |
+| `on_stop` | `stop` | Application is stopped via file/UDP command |
+| `on_heartbeat` | `heartbeat` | Heartbeat ping (`p<pid>`) is received |
+| `on_first_heartbeat` | `first_heartbeat` | First heartbeat is received after start/restart |
+| `on_heartbeat_timeout` | `heartbeat_timeout` | Application misses its heartbeat deadline |
+| `on_progress_timeout` | `progress_timeout` | Application misses its progress signal deadline |
+| `on_circuit_open` | `circuit_open` | Circuit-breaker opens after repeated failures |
+| `on_cooldown_start` | `cooldown_start` | Cooldown period begins |
+
+### Environment Variables Passed to Hooks
+
+- `WATCHDOG_EVENT`: Event name (see table above)
+- `WATCHDOG_APP`: Application name
+- `WATCHDOG_PID`: Application PID (`0` if not running)
+- `WATCHDOG_RETRY_COUNT`: Current retry count
+- `WATCHDOG_FAILURE_COUNT`: Current failure count in window
+- `WATCHDOG_TIMESTAMP`: Unix epoch timestamp
+
+### Example
+
+```ini
+[processWatchdog]
+udp_port = 12345
+hook_timeout = 10
+on_crash = /usr/local/bin/notify.sh
+
+[app:Bot]
+start_delay = 5
+heartbeat_delay = 30
+heartbeat_interval = 15
+cmd = /usr/bin/python3 bot.py
+on_restart = logger -t watchdog "$WATCHDOG_APP restarted (pid=$WATCHDOG_PID)"
+```
+
 ## Compilation
 A `Makefile` is included to compile the Process Watchdog application.
 

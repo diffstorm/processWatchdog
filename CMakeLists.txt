@@ -18,6 +18,7 @@ add_executable(processWatchdog
     src/config.c
     src/filecmd.c
     src/heartbeat.c
+    src/hook.c
     src/ini.c
     src/log.c
     src/process.c
@@ -27,6 +28,9 @@ add_executable(processWatchdog
     src/test.c
     src/utils.c
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(processWatchdog PRIVATE Threads::Threads)
 
 # Add the unit tests
 enable_testing()

@@ -21,6 +21,8 @@
 #ifndef APPS_H
 #define APPS_H
 
+#include "hook.h"
+
 #include <stdbool.h>
 #include <time.h>
 
@@ -78,6 +80,8 @@ typedef struct
     bool in_cooldown; /**< Flag indicating if in cooldown period */
     time_t cooldown_start_time; /**< Start time of current cooldown */
     time_t cooldown_end_time; /**< End time of current cooldown */
+    // Event hooks
+    char hooks[HOOK_EVENT_COUNT][MAX_APP_CMD_LENGTH]; /**< Per-app hook commands indexed by hook_event_t. */
 } Application_t;
 
 typedef enum
@@ -104,6 +108,8 @@ typedef struct
         } daily_time;
         long interval_minutes;
     } reboot_params; /**< Periodic reboot parameters. */
+    int hook_timeout; /**< Hook execution timeout in seconds. */
+    char hooks[HOOK_EVENT_COUNT][MAX_APP_CMD_LENGTH]; /**< Global hook commands indexed by hook_event_t. */
 } AppState_t;
 
 // Function prototypes

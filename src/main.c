@@ -27,6 +27,7 @@
 #include "config.h"
 #include "process.h"
 #include "heartbeat.h"
+#include "hook.h"
 #include "log.h"
 #include "utils.h"
 #include "status.h"
@@ -70,9 +71,11 @@ void parse_commands(char *data, int length, int socket)
                     LOGD("%s first heartbeat after %d seconds", get_app_name(i), t);
                     stats_update_first_heartbeat_time(i, t);
                     heartbeat_set_first_received(i);
+                    hook_trigger(i, HOOK_EVENT_FIRST_HEARTBEAT);
                 }
 
                 heartbeat_update_time(i);
+                hook_trigger(i, HOOK_EVENT_HEARTBEAT);
 
                 if(cmd.has_progress_flag)
                 {
@@ -100,6 +103,11 @@ void parse_commands(char *data, int length, int socket)
                     {
                         process_start(i);
                         filecmd_remove_start(i);
+
+                        if(process_is_started(i))
+                        {
+                            hook_trigger(i, HOOK_EVENT_APP_START);
+                        }
                     }
                 }
             }
@@ -116,6 +124,7 @@ void parse_commands(char *data, int length, int socket)
                     {
                         process_kill(i);
                         filecmd_create_stop(i);
+                        hook_trigger(i, HOOK_EVENT_APP_STOP);
                     }
                 }
             }
@@ -523,6 +532,7 @@ int main(int argc, char *argv[])
                             LOGE("Process %s has not sent a progress signal for %d seconds (timeout: %ds), restarting",
                                  app->name, elapsed, app->progress_timeout);
                             stats_heartbeat_reset_at(i);
+                            hook_trigger(i, HOOK_EVENT_PROGRESS_TIMEOUT);
                             process_restart(i);
                             // last_progress_time reset handled in process_restart
                             continue;
@@ -541,6 +551,7 @@ int main(int argc, char *argv[])
                     
                     LOGE("Process %s has crashed, restarting", get_app_name(i));
                     stats_crashed_at(i);
+                    hook_trigger(i, HOOK_EVENT_APP_CRASH);
                     process_restart(i);
                     
                     // Log cooldown status if in cooldown
@@ -557,12 +568,14 @@ int main(int argc, char *argv[])
                 {
                     LOGE("Process %s has not sent a heartbeat in time, restarting", get_app_name(i));
                     stats_heartbeat_reset_at(i);
+                    hook_trigger(i, HOOK_EVENT_HEARTBEAT_TIMEOUT);
                     process_restart(i);
                 }
                 else if(filecmd_stop(i))
                 {
                     LOGN("Process %s has stopped by file command", get_app_name(i));
                     process_kill(i);
+                    hook_trigger(i, HOOK_EVENT_APP_STOP);
                 }
                 else if(filecmd_restart(i))
                 {
@@ -586,6 +599,7 @@ int main(int argc, char *argv[])
                     {
                         LOGN("Process %s has started", get_app_name(i));
                         stats_started_at(i);
+                        hook_trigger(i, HOOK_EVENT_APP_START);
                         filecmd_remove_start(i);
                         filecmd_remove_restart(i);
                     }
