@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.4.6] - 2026-12-07
 
 ### Added
 - **Event Hooks**: Run custom scripts asynchronously on lifecycle and heartbeat events

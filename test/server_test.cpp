@@ -133,10 +133,16 @@ TEST(HookTest, EventKeyAndNameMapping)
     EXPECT_STREQ(hook_event_name(HOOK_EVENT_APP_CRASH), "crash");
     EXPECT_STREQ(hook_event_name(HOOK_EVENT_HEARTBEAT), "heartbeat");
     EXPECT_EQ(hook_event_key(HOOK_EVENT_COUNT), nullptr);
+    EXPECT_EQ(hook_event_key((hook_event_t)-1), nullptr);
     EXPECT_STREQ(hook_event_name(HOOK_EVENT_COUNT), "unknown");
+    EXPECT_STREQ(hook_event_name((hook_event_t)-1), "unknown");
 
-    EXPECT_EQ(hook_event_from_key("on_crash"), HOOK_EVENT_APP_CRASH);
-    EXPECT_EQ(hook_event_from_key("on_heartbeat"), HOOK_EVENT_HEARTBEAT);
+    for(int i = 0; i < HOOK_EVENT_COUNT; i++)
+    {
+        hook_event_t ev = (hook_event_t)i;
+        EXPECT_EQ(hook_event_from_key(hook_event_key(ev)), ev);
+    }
+
     EXPECT_EQ(hook_event_from_key("nonexistent"), HOOK_EVENT_COUNT);
     EXPECT_EQ(hook_event_from_key(nullptr), HOOK_EVENT_COUNT);
 }

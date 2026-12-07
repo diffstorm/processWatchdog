@@ -203,7 +203,7 @@ extern char *optarg;
 extern int opterr, optind;
 
 #define APPNAME     basename(argv[0])
-#define VERSION     "1.4.5"
+#define VERSION     "1.4.6"
 #define OPTSTR      "i:v:t:s::jh"
 #define USAGE_FMT   "%s -i <file.ini> [-v|--version] [-h|--help] [-t testname] [-s[app]] [-j]\n"
 

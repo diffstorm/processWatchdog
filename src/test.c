@@ -243,7 +243,9 @@ static int test_hooks(void)
 {
     const char *ini_path = "test_pw_hooks.ini";
     const char *out_path = "test_pw_hook.out";
+    const char *global_out_path = "test_pw_hook_global.out";
     remove(out_path);
+    remove(global_out_path);
 
     FILE *f = fopen(ini_path, "w");
     if(!f)
@@ -257,6 +259,7 @@ static int test_hooks(void)
             "udp_port = 12345\n"
             "hook_timeout = 5\n"
             "on_crash = echo global_crash\n"
+            "on_start = printf '%%s:%%s' \"$WATCHDOG_EVENT\" \"$WATCHDOG_APP\" > %s\n"
             "\n"
             "[app:HookApp]\n"
             "start_delay = 1\n"
@@ -265,6 +268,7 @@ static int test_hooks(void)
             "on_crash = printf '%%s:%%s:%%s' \"$WATCHDOG_EVENT\" \"$WATCHDOG_APP\" \"$WATCHDOG_PID\" > %s\n"
             "on_heartbeat = false\n"
             "cmd = /bin/true\n",
+            global_out_path,
             out_path);
     fclose(f);
 
@@ -294,30 +298,23 @@ static int test_hooks(void)
     }
 
     // Invalid hook_timeout must be rejected
-    FILE *bad = fopen(ini_path, "w");
-    if(bad)
-    {
-        fprintf(bad, "[processWatchdog]\nudp_port = 12345\nhook_timeout = 0\n\n[app:A]\ncmd = /bin/true\n");
-        fclose(bad);
-        Application_t tmp_apps[MAX_APPS];
-        AppState_t tmp_state = {0};
-        if(config_parse_file(ini_path, tmp_apps, MAX_APPS, &tmp_state) == 0)
-        {
-            printf("hooks: invalid hook_timeout=0 was NOT rejected\n");
-            pass = 0;
-        }
-        remove(ini_path);
-    }
+    pass &= config_is_rejected("hook_timeout=0",
+                               "hook_timeout = 0\n\n[app:A]\ncmd = /bin/true\n");
 
-    // Trigger per-app on_crash hook and a failing on_heartbeat hook (must not crash watchdog)
+    // Out-of-bounds triggers must be harmless no-ops
+    hook_trigger(-1, HOOK_EVENT_APP_CRASH);
+    hook_trigger(0, HOOK_EVENT_COUNT);
+
+    // Trigger per-app override (on_crash), global fallback (on_start), and failing hook (on_heartbeat)
     apps[0].pid = 4242;
     hook_trigger(0, HOOK_EVENT_APP_CRASH);
+    hook_trigger(0, HOOK_EVENT_APP_START);
     hook_trigger(0, HOOK_EVENT_HEARTBEAT);
 
     // Wait up to 2 seconds for throwaway threads to finish
     for(int attempt = 0; attempt < 40; attempt++)
     {
-        if(f_exist(out_path) && hook_active_count() == 0)
+        if(f_exist(out_path) && f_exist(global_out_path) && hook_active_count() == 0)
         {
             break;
         }
@@ -344,7 +341,27 @@ static int test_hooks(void)
         }
     }
 
+    FILE *gout = fopen(global_out_path, "r");
+    if(!gout)
+    {
+        printf("hooks: global fallback hook output file was not created\n");
+        pass = 0;
+    }
+    else
+    {
+        size_t n = fread(buf, 1, sizeof(buf) - 1, gout);
+        buf[n] = '\0';
+        fclose(gout);
+
+        if(0 != strcmp(buf, "start:HookApp"))
+        {
+            printf("hooks: unexpected global fallback output '%s' (want 'start:HookApp')\n", buf);
+            pass = 0;
+        }
+    }
+
     remove(out_path);
+    remove(global_out_path);
     memset(apps, 0, sizeof(Application_t) * MAX_APPS);
     memset(state, 0, sizeof(AppState_t));
     return pass ? 0 : 1;
