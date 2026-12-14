@@ -18,12 +18,16 @@
 #ifndef HOOK_H
 #define HOOK_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define HOOK_DEFAULT_TIMEOUT 10 /**< Default hook execution timeout in seconds. */
 #define HOOK_MAX_ACTIVE      32 /**< Maximum concurrent throwaway hook threads. */
+#define MAX_HOOK_CMD_LENGTH  1024 /**< Maximum length of a hook command (fits curl/webhook one-liners). */
+#define HOOK_OUTPUT_MAX      512 /**< Bytes of hook stdout/stderr kept for the watchdog log. */
 
 /**
     @enum hook_event_t
@@ -87,6 +91,24 @@ void hook_trigger(int app_index, hook_event_t event);
     @return Active hook thread count.
 */
 int hook_active_count(void);
+
+/**
+    @brief Returns how many hooks have failed (non-zero exit, signal or timeout) since start.
+
+    @return Failed hook count (for diagnostics/tests).
+*/
+int hook_failed_count(void);
+
+/**
+    @brief Waits until all active hooks have finished, or the timeout expires.
+
+    Used on watchdog shutdown so hooks triggered for the final stop events get a chance
+    to run before the process exits (detached threads die with the process).
+
+    @param timeout_ms Maximum time to wait in milliseconds.
+    @return true if no hooks are active anymore, false on timeout.
+*/
+bool hook_wait_idle(int timeout_ms);
 
 #ifdef __cplusplus
 }

@@ -14,7 +14,6 @@
 */
 
 #include "config.h"
-#define INI_MAX_LINE MAX_APP_CMD_LENGTH
 #include "ini.h"
 #include "log.h"
 #include "utils.h"
@@ -45,7 +44,43 @@ static time_t config_get_file_modified_time(const char *path)
     return attr.st_mtime;
 }
 
-static int config_parse_hook(char (*hooks)[MAX_APP_CMD_LENGTH], const char *name,
+/*
+    inih reads fixed-size line chunks: a line longer than INI_MAX_LINE is silently split, the
+    value truncated and the remainder parsed as a separate (bogus) line. For hook commands
+    containing a URL the remainder even parses as "key:value" and is ignored, so the hook
+    just silently never works. Reject such files loudly instead.
+*/
+static int config_check_line_lengths(const char *ini_path)
+{
+    FILE *f = fopen(ini_path, "r");
+
+    if(!f)
+    {
+        return 0; // ini_parse reports the open error
+    }
+
+    char buf[INI_MAX_LINE];
+    int lineno = 0;
+    int rc = 0;
+
+    while(fgets(buf, sizeof(buf), f) != NULL)
+    {
+        lineno++;
+        size_t len = strlen(buf);
+
+        if(len == sizeof(buf) - 1 && buf[len - 1] != '\n' && !feof(f))
+        {
+            LOGE("%s line %d is longer than %d characters", ini_path, lineno, INI_MAX_LINE - 3);
+            rc = 1;
+            break;
+        }
+    }
+
+    fclose(f);
+    return rc;
+}
+
+static int config_parse_hook(char (*hooks)[MAX_HOOK_CMD_LENGTH], const char *name,
                              const char *value, const char *scope)
 {
     hook_event_t ev = hook_event_from_key(name);
@@ -55,13 +90,13 @@ static int config_parse_hook(char (*hooks)[MAX_APP_CMD_LENGTH], const char *name
         return -1; // Not a hook key
     }
 
-    if(strlen(value) >= MAX_APP_CMD_LENGTH)
+    if(strlen(value) >= MAX_HOOK_CMD_LENGTH)
     {
-        LOGE("Invalid hook %s for %s - longer than %d characters", name, scope, MAX_APP_CMD_LENGTH);
+        LOGE("Invalid hook %s for %s - longer than %d characters", name, scope, MAX_HOOK_CMD_LENGTH - 1);
         return 0; // Error
     }
 
-    snprintf(hooks[ev], MAX_APP_CMD_LENGTH, "%s", value);
+    snprintf(hooks[ev], MAX_HOOK_CMD_LENGTH, "%s", value);
     return 1; // Parsed
 }
 
@@ -412,6 +447,12 @@ int config_parse_file(const char *ini_path, Application_t *apps, int max_apps, A
     LOGD("Reading ini file %s", ini_path);
     // Prepare user data for the handler
     void *user_data[2] = { apps, state };
+
+    if(config_check_line_lengths(ini_path))
+    {
+        LOGE("Failed to parse INI file %s", ini_path);
+        return 1;
+    }
 
     // ini_parse returns 0 on success, the line number of the first error on a handler
     // rejection (a positive value), or negative on file-open/alloc error. Treat ANY

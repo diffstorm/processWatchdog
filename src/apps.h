@@ -67,6 +67,7 @@ typedef struct
     int retry_count; /**< Current retry count for restart policy. */
     time_t last_failure_time; /**< Time when the last failure occurred. */
     time_t last_progress_time; /**< Monotonic time of last progress signal. */
+    bool failure_reported; /**< Current failure already reported (log/stats/hooks/circuit); cleared on next start. */
     // Circuit-breaker
     int circuit_breaker_threshold; /**< 0 = disabled, N = restart after N failures in window */
     int circuit_breaker_window; /**< Window in seconds for failure counting (0 = default 300) */
@@ -81,7 +82,7 @@ typedef struct
     time_t cooldown_start_time; /**< Start time of current cooldown */
     time_t cooldown_end_time; /**< End time of current cooldown */
     // Event hooks
-    char hooks[HOOK_EVENT_COUNT][MAX_APP_CMD_LENGTH]; /**< Per-app hook commands indexed by hook_event_t. */
+    char hooks[HOOK_EVENT_COUNT][MAX_HOOK_CMD_LENGTH]; /**< Per-app hook commands indexed by hook_event_t. */
 } Application_t;
 
 typedef enum
@@ -109,7 +110,7 @@ typedef struct
         long interval_minutes;
     } reboot_params; /**< Periodic reboot parameters. */
     int hook_timeout; /**< Hook execution timeout in seconds. */
-    char hooks[HOOK_EVENT_COUNT][MAX_APP_CMD_LENGTH]; /**< Global hook commands indexed by hook_event_t. */
+    char hooks[HOOK_EVENT_COUNT][MAX_HOOK_CMD_LENGTH]; /**< Global hook commands indexed by hook_event_t. */
 } AppState_t;
 
 // Function prototypes

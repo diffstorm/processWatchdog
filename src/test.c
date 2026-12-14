@@ -24,10 +24,15 @@
 #include "status.h"
 #include "heartbeat.h"
 #include "hook.h"
+#include "ini.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <unistd.h>
+
+#define INI_TEST_LONG_LINE (INI_MAX_LINE + 100)
 
 /* internal macros */
 #define cmp(x)  if(0 == strcmp(testname, x))
@@ -246,6 +251,8 @@ static int test_hooks(void)
     const char *global_out_path = "test_pw_hook_global.out";
     remove(out_path);
     remove(global_out_path);
+    // Same disposition as the watchdog sets in udp_start() (and not inherited SIG_IGN).
+    signal(SIGCHLD, SIG_DFL);
 
     FILE *f = fopen(ini_path, "w");
     if(!f)
@@ -253,6 +260,18 @@ static int test_hooks(void)
         printf("hooks: could not create temp ini\n");
         return 1;
     }
+
+    // A realistic webhook one-liner longer than inih's old 200-char line limit: it used to be
+    // split silently (the URL tail parsed as a bogus "key:value" line) and never ran.
+    char long_hook[600];
+    int lh = snprintf(long_hook, sizeof(long_hook),
+                      "curl -s -m 5 -X POST https://api.example.com/bot123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ/sendMessage"
+                      " -d chat_id=-1001234567890 -d text=watchdog_stop_event");
+    while(lh < 400 && lh < (int)sizeof(long_hook) - 1)
+    {
+        long_hook[lh++] = 'x';
+    }
+    long_hook[lh] = '\0';
 
     fprintf(f,
             "[processWatchdog]\n"
@@ -267,9 +286,11 @@ static int test_hooks(void)
             "heartbeat_interval = 10\n"
             "on_crash = printf '%%s:%%s:%%s' \"$WATCHDOG_EVENT\" \"$WATCHDOG_APP\" \"$WATCHDOG_PID\" > %s\n"
             "on_heartbeat = false\n"
+            "on_stop = %s\n"
             "cmd = /bin/true\n",
             global_out_path,
-            out_path);
+            out_path,
+            long_hook);
     fclose(f);
 
     Application_t *apps = apps_get_array();
@@ -301,6 +322,28 @@ static int test_hooks(void)
     pass &= config_is_rejected("hook_timeout=0",
                                "hook_timeout = 0\n\n[app:A]\ncmd = /bin/true\n");
 
+    // Long hook command must survive parsing intact
+    if(0 != strcmp(apps[0].hooks[HOOK_EVENT_APP_STOP], long_hook))
+    {
+        printf("hooks: long on_stop hook truncated (%zu of %zu chars)\n",
+               strlen(apps[0].hooks[HOOK_EVENT_APP_STOP]), strlen(long_hook));
+        pass = 0;
+    }
+
+    // A line longer than the INI line limit must be rejected, not silently split
+    {
+        static char body[INI_TEST_LONG_LINE + 64];
+        int n = snprintf(body, sizeof(body), "[app:A]\ncmd = /bin/true\non_crash = echo ");
+        while(n < INI_TEST_LONG_LINE)
+        {
+            body[n++] = 'y';
+        }
+        body[n++] = '\n';
+        body[n] = '\0';
+        pass &= config_is_rejected("over-long line", body);
+    }
+
+    int failed_before = hook_failed_count();
     // Out-of-bounds triggers must be harmless no-ops
     hook_trigger(-1, HOOK_EVENT_APP_CRASH);
     hook_trigger(0, HOOK_EVENT_COUNT);
@@ -322,6 +365,14 @@ static int test_hooks(void)
     }
 
     char buf[128] = {0};
+
+    // The failing hook (on_heartbeat = false) must be observed as a failure: this needs a
+    // real exit status, which was lost while SIGCHLD was ignored (auto-reaped children).
+    if(hook_failed_count() != failed_before + 1)
+    {
+        printf("hooks: expected 1 failed hook, got %d\n", hook_failed_count() - failed_before);
+        pass = 0;
+    }
     FILE *out = fopen(out_path, "r");
     if(!out)
     {
@@ -360,8 +411,89 @@ static int test_hooks(void)
         }
     }
 
-    remove(out_path);
-    remove(global_out_path);
+    return pass ? 0 : 1;
+}
+
+/*
+    Anti-flap state machine: failures open the circuit, the circuit starts a cooldown (the
+    on_circuit_open / on_cooldown_start paths that were unreachable before), cooldown expiry
+    allows one trial, a failed trial re-opens it, the Nth cooldown requires a manual ack, and
+    a trial that survives a whole window closes the circuit again.
+*/
+#define AF_CHECK(cond, ...) do { if(!(cond)) { printf("anti_flap: " __VA_ARGS__); printf("\n"); pass = 0; } } while(0)
+
+static int test_anti_flap(void)
+{
+    Application_t *apps = apps_get_array();
+    AppState_t *state = apps_get_state();
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t)); // no hooks configured
+    state->app_count = 1;
+    snprintf(apps[0].name, sizeof(apps[0].name), "FlapApp");
+    apps[0].circuit_breaker_threshold = 3;
+    apps[0].circuit_breaker_window = 300;
+    apps[0].cooldown_period = 120;
+    apps[0].cooldown_manual_ack_threshold = 2;
+
+    Application_t *a = &apps[0];
+    int pass = 1;
+
+    // Below the threshold: still closed, restarts allowed.
+    process_record_failure(0);
+    process_record_failure(0);
+    AF_CHECK(a->circuit_state == 0 && a->failure_count == 2, "expected CLOSED with 2 failures");
+    AF_CHECK(process_circuit_allows_restart(0), "restart must be allowed while CLOSED");
+
+    // Threshold reached: open + cooldown #1.
+    process_record_failure(0);
+    AF_CHECK(a->circuit_state == 1, "circuit should be OPEN (state %d)", a->circuit_state);
+    AF_CHECK(a->in_cooldown && a->cooldown_count == 1, "cooldown #1 should have started");
+    AF_CHECK(!process_circuit_allows_restart(0), "restart must be blocked during cooldown");
+
+    // Extra failures while open are not counted again.
+    process_record_failure(0);
+    AF_CHECK(a->cooldown_count == 1, "failure while OPEN must not start another cooldown");
+
+    // Cooldown expiry -> HALF_OPEN trial.
+    a->cooldown_end_time = (time_t)(get_monotonic_time() - 1);
+    AF_CHECK(process_circuit_allows_restart(0), "restart must be allowed after cooldown expiry");
+    AF_CHECK(a->circuit_state == 2 && !a->in_cooldown, "expected HALF_OPEN after cooldown");
+
+    // Trial fails quickly -> OPEN again, cooldown #2 which requires a manual ack.
+    process_record_failure(0);
+    AF_CHECK(a->circuit_state == 1 && a->cooldown_count == 2, "failed trial should re-open (cooldown #2)");
+    a->cooldown_end_time = (time_t)(get_monotonic_time() - 1);
+    AF_CHECK(!process_circuit_allows_restart(0), "cooldown #2 must wait for manual ack");
+
+    char json[256];
+    char v[16];
+    AF_CHECK(build_status_json(0, json, sizeof(json)) > 0 &&
+             status_extract_field(json, "ack_required", v, sizeof(v)) == 0 && 0 == strcmp(v, "true"),
+             "status must report ack_required=true");
+
+    // Manual ack (state part of process_resume, without forking a process).
+    a->in_cooldown = false;
+    a->cooldown_count = 0;
+    a->circuit_state = 0;
+    a->failure_count = 0;
+    a->window_start_time = 0;
+    AF_CHECK(process_circuit_allows_restart(0), "restart must be allowed after manual ack");
+
+    // Without cooldown: OPEN -> HALF_OPEN after 2x window; a trial that survives the window
+    // closes the circuit on the next failure.
+    a->cooldown_period = 0;
+    for(int k = 0; k < 3; k++)
+    {
+        process_record_failure(0);
+    }
+    AF_CHECK(a->circuit_state == 1 && !a->in_cooldown, "expected OPEN without cooldown");
+    AF_CHECK(!process_circuit_allows_restart(0), "restart must be blocked while OPEN");
+    a->window_start_time = (time_t)(get_monotonic_time() - 2 * a->circuit_breaker_window);
+    AF_CHECK(process_circuit_allows_restart(0) && a->circuit_state == 2, "expected HALF_OPEN after 2x window");
+    a->window_start_time = (time_t)(get_monotonic_time() - a->circuit_breaker_window);
+    process_record_failure(0);
+    AF_CHECK(a->circuit_state == 0 && a->failure_count == 1, "stable trial should close the circuit");
+
     memset(apps, 0, sizeof(Application_t) * MAX_APPS);
     memset(state, 0, sizeof(AppState_t));
     return pass ? 0 : 1;
@@ -383,6 +515,7 @@ static const struct { const char *name; test_fn_t fn; } integration_tests[] =
     { "status_json",       test_status_json },
     { "heartbeat_timeout", test_heartbeat_timeout },
     { "hooks",             test_hooks },
+    { "anti_flap",         test_anti_flap },
 };
 
 // Runs one integration test by name; prints PASS/FAIL. Returns 0 pass / 1 fail / -1 not found.

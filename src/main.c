@@ -203,7 +203,7 @@ extern char *optarg;
 extern int opterr, optind;
 
 #define APPNAME     basename(argv[0])
-#define VERSION     "1.4.6"
+#define VERSION     "1.4.7"
 #define OPTSTR      "i:v:t:s::jh"
 #define USAGE_FMT   "%s -i <file.ini> [-v|--version] [-h|--help] [-t testname] [-s[app]] [-j]\n"
 
@@ -529,10 +529,18 @@ int main(int argc, char *argv[])
 
                         if(elapsed > app->progress_timeout)
                         {
-                            LOGE("Process %s has not sent a progress signal for %d seconds (timeout: %ds), restarting",
-                                 app->name, elapsed, app->progress_timeout);
-                            stats_heartbeat_reset_at(i);
-                            hook_trigger(i, HOOK_EVENT_PROGRESS_TIMEOUT);
+                            // Report once per failure: while a restart is held back (backoff,
+                            // open circuit, cooldown) this branch runs again every tick.
+                            if(!app->failure_reported)
+                            {
+                                app->failure_reported = true;
+                                LOGE("Process %s has not sent a progress signal for %d seconds (timeout: %ds), restarting",
+                                     app->name, elapsed, app->progress_timeout);
+                                stats_heartbeat_reset_at(i);
+                                hook_trigger(i, HOOK_EVENT_PROGRESS_TIMEOUT);
+                                process_record_failure(i);
+                            }
+
                             process_restart(i);
                             // last_progress_time reset handled in process_restart
                             continue;
@@ -548,27 +556,34 @@ int main(int argc, char *argv[])
                 {
                     Application_t *apps = apps_get_array();
                     Application_t *app = &apps[i];
-                    
-                    LOGE("Process %s has crashed, restarting", get_app_name(i));
-                    stats_crashed_at(i);
-                    hook_trigger(i, HOOK_EVENT_APP_CRASH);
-                    process_restart(i);
-                    
-                    // Log cooldown status if in cooldown
-                    if(app->in_cooldown)
+
+                    // Report once per failure: while a restart is held back (backoff, open
+                    // circuit, cooldown, max_retries) this branch runs again every tick, which
+                    // used to fire on_crash and count a crash every 500 ms.
+                    if(!app->failure_reported)
                     {
-                        // cooldown_end_time is monotonic (process.c), so compare against the
-                        // monotonic clock — not wall-clock time(NULL) (different epoch = garbage).
-                        time_t remaining = app->cooldown_end_time - get_monotonic_time();
-                        LOGN("Cooldown active for %s: %ds remaining",
-                             app->name, (int)remaining);
+                        app->failure_reported = true;
+                        LOGE("Process %s has crashed, restarting", get_app_name(i));
+                        stats_crashed_at(i);
+                        hook_trigger(i, HOOK_EVENT_APP_CRASH);
+                        process_record_failure(i);
                     }
+
+                    process_restart(i);
                 }
                 else if(heartbeat_is_timeout(i))
                 {
-                    LOGE("Process %s has not sent a heartbeat in time, restarting", get_app_name(i));
-                    stats_heartbeat_reset_at(i);
-                    hook_trigger(i, HOOK_EVENT_HEARTBEAT_TIMEOUT);
+                    Application_t *app = &apps_get_array()[i];
+
+                    if(!app->failure_reported)
+                    {
+                        app->failure_reported = true;
+                        LOGE("Process %s has not sent a heartbeat in time, restarting", get_app_name(i));
+                        stats_heartbeat_reset_at(i);
+                        hook_trigger(i, HOOK_EVENT_HEARTBEAT_TIMEOUT);
+                        process_record_failure(i);
+                    }
+
                     process_restart(i);
                 }
                 else if(filecmd_stop(i))
@@ -701,13 +716,23 @@ int main(int argc, char *argv[])
         stats_write_to_file(i, get_app_name(i));
         stats_print_to_file(i, get_app_name(i));
         // Kill running applications
+        bool was_running = process_is_running(i);
         process_kill(i);
 
         if(!process_is_running(i))
         {
             LOGN("Process %s has ended", get_app_name(i));
+
+            if(was_running)
+            {
+                hook_trigger(i, HOOK_EVENT_APP_STOP);
+            }
         }
     }
+
+    // Hooks run in detached threads that die with the process: give the final on_stop
+    // hooks (and any still in flight) a chance to finish before exiting.
+    hook_wait_idle(apps_get_state()->hook_timeout * 1000 + 500);
 
     LOGN("%s ended with return code %d", APPNAME, return_code);
     return return_code;

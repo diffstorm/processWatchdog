@@ -30,6 +30,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <ctype.h>
 
 /**
     @brief Calculates the exponential backoff delay.
@@ -164,6 +165,28 @@ bool process_is_running(int app_index)
 
     if(pid <= 0)
     {
+        return false;
+    }
+
+    // Reap our child if it has exited. SIGCHLD is no longer ignored (so hook exit statuses
+    // are observable), which means an exited app stays a zombie until waited for - and
+    // kill(pid, 0) succeeds on a zombie, so without this a crashed app would look alive.
+    int wstatus = 0;
+    pid_t reaped = waitpid((pid_t)pid, &wstatus, WNOHANG);
+
+    if(reaped == (pid_t)pid)
+    {
+        if(WIFEXITED(wstatus))
+        {
+            LOGN("Process %s (PID %d) exited with status %d",
+                 get_app_name(app_index), pid, WEXITSTATUS(wstatus));
+        }
+        else if(WIFSIGNALED(wstatus))
+        {
+            LOGN("Process %s (PID %d) was killed by signal %d",
+                 get_app_name(app_index), pid, WTERMSIG(wstatus));
+        }
+
         return false;
     }
 
@@ -305,6 +328,8 @@ void process_start(int app_index)
         }
 
         LOGI("Process %s started (PID %d): %s", apps[app_index].name, apps[app_index].pid, apps[app_index].cmd);
+        // A fresh run: its next failure must be reported (hooks, stats, circuit-breaker).
+        apps[app_index].failure_reported = false;
         // Use heartbeat module to update heartbeat time
         heartbeat_update_time(app_index);
     }
@@ -387,9 +412,17 @@ void process_kill(int app_index)
         {
             LOGI("Process %s killed", apps[app_index].name);
 
-            if(!process_is_running(app_index))
+            // SIGKILL delivery is asynchronous: give the kernel a moment, and let
+            // process_is_running() reap the zombie, before declaring failure.
+            for(int attempt = 0; attempt < 20; attempt++)
             {
-                killed = true;
+                if(!process_is_running(app_index))
+                {
+                    killed = true;
+                    break;
+                }
+
+                usleep(50000);
             }
         }
     }
@@ -412,66 +445,188 @@ void process_kill(int app_index)
     }
 }
 
+/*
+    Anti-flap state machine (circuit-breaker + cooldown)
+
+    Failures are counted once per detected failure via process_record_failure() (crash,
+    heartbeat timeout, progress timeout) - NOT per process_restart() call, which the main
+    loop repeats every tick while a restart is held back.
+
+      CLOSED    : restarts allowed; threshold failures within the window -> OPEN
+      OPEN      : restarts blocked.
+                  cooldown_period > 0 : cooldown runs; on expiry -> HALF_OPEN (trial), unless
+                                        this is the Nth consecutive cooldown and a manual ack is
+                                        required (resume<app> file or k<app> UDP command).
+                  cooldown_period = 0 : -> HALF_OPEN after 2x circuit_breaker_window.
+      HALF_OPEN : one trial run. A failure within circuit_breaker_window re-opens the circuit;
+                  a trial that survives the window closes it (evaluated at the next failure).
+*/
+#define CIRCUIT_CLOSED    0
+#define CIRCUIT_OPEN      1
+#define CIRCUIT_HALF_OPEN 2
+
+static bool cooldown_ack_required(const Application_t *app)
+{
+    return app->cooldown_period > 0 && app->cooldown_manual_ack_threshold > 0 &&
+           app->cooldown_count >= app->cooldown_manual_ack_threshold;
+}
+
+static void circuit_open(int app_index, long now)
+{
+    Application_t *app = &apps_get_array()[app_index];
+
+    app->circuit_state = CIRCUIT_OPEN;
+    app->window_start_time = now; // OPEN timestamp (HALF_OPEN after 2x window w/o cooldown)
+    LOGE("Circuit OPEN for %s after %d failure(s) within %ds",
+         app->name, app->failure_count, app->circuit_breaker_window);
+    hook_trigger(app_index, HOOK_EVENT_CIRCUIT_OPEN);
+
+    if(app->cooldown_period > 0)
+    {
+        app->in_cooldown = true;
+        app->cooldown_count++;
+        app->cooldown_start_time = now;
+        app->cooldown_end_time = now + app->cooldown_period;
+
+        if(cooldown_ack_required(app))
+        {
+            // File commands are lower-case (see filecmd.c get_file_name).
+            char lname[MAX_APP_NAME_LENGTH];
+            size_t k = 0;
+
+            for(; app->name[k] != '\0' && k < sizeof(lname) - 1; k++)
+            {
+                lname[k] = (char)tolower((unsigned char)app->name[k]);
+            }
+
+            lname[k] = '\0';
+            LOGN("Cooldown %d for %s requires manual ack: create 'resume%s' file or send 'k%s' over UDP",
+                 app->cooldown_count, app->name, lname, app->name);
+        }
+        else
+        {
+            LOGN("Cooldown started for %s (count: %d, period: %ds)",
+                 app->name, app->cooldown_count, app->cooldown_period);
+        }
+
+        hook_trigger(app_index, HOOK_EVENT_COOLDOWN_START);
+    }
+}
+
+void process_record_failure(int app_index)
+{
+    Application_t *app = &apps_get_array()[app_index];
+
+    if(app->circuit_breaker_threshold <= 0)
+    {
+        return;
+    }
+
+    long now = get_monotonic_time();
+
+    if(app->circuit_state == CIRCUIT_OPEN)
+    {
+        return; // already open; nothing more to count
+    }
+
+    if(app->circuit_state == CIRCUIT_HALF_OPEN)
+    {
+        if(now - app->window_start_time < app->circuit_breaker_window)
+        {
+            // Trial run failed too soon: re-open.
+            app->failure_count++;
+            circuit_open(app_index, now);
+            return;
+        }
+
+        // Trial run survived a full window: the app has recovered.
+        LOGN("Circuit CLOSED for %s, trial run was stable", app->name);
+        app->circuit_state = CIRCUIT_CLOSED;
+        app->cooldown_count = 0;
+        app->window_start_time = 0;
+    }
+
+    if(app->window_start_time == 0 || now - app->window_start_time >= app->circuit_breaker_window)
+    {
+        if(app->window_start_time != 0)
+        {
+            // A whole window passed without the circuit opening: flapping episode is over.
+            app->cooldown_count = 0;
+        }
+
+        app->window_start_time = now;
+        app->failure_count = 0;
+    }
+
+    app->failure_count++;
+
+    if(app->failure_count >= app->circuit_breaker_threshold)
+    {
+        circuit_open(app_index, now);
+    }
+}
+
+bool process_circuit_allows_restart(int app_index)
+{
+    Application_t *app = &apps_get_array()[app_index];
+
+    if(app->circuit_breaker_threshold <= 0)
+    {
+        return true;
+    }
+
+    long now = get_monotonic_time();
+
+    if(app->circuit_state != CIRCUIT_OPEN)
+    {
+        return true;
+    }
+
+    if(app->in_cooldown)
+    {
+        if(cooldown_ack_required(app))
+        {
+            LOGD("Process %s waiting for manual ack", app->name);
+            return false;
+        }
+
+        if(now < app->cooldown_end_time)
+        {
+            LOGD("Process %s in cooldown: %lds remaining", app->name, (long)(app->cooldown_end_time - now));
+            return false;
+        }
+
+        app->in_cooldown = false;
+        app->cooldown_end_time = 0;
+        LOGN("Cooldown expired for %s, circuit HALF_OPEN: allowing one trial restart", app->name);
+    }
+    else if(now - app->window_start_time >= (long)app->circuit_breaker_window * 2)
+    {
+        LOGN("Circuit HALF_OPEN for %s, allowing one trial restart", app->name);
+    }
+    else
+    {
+        LOGD("Circuit OPEN for %s, blocking restart", app->name);
+        return false;
+    }
+
+    app->circuit_state = CIRCUIT_HALF_OPEN;
+    app->failure_count = 0;
+    app->window_start_time = now; // trial start
+    return true;
+}
+
 void process_restart(int app_index)
 {
     Application_t *apps = apps_get_array();
     Application_t *app = &apps[app_index];
     LOGD("Restarting process %s", app->name);
-    
-    // Circuit-breaker check
-    if(app->circuit_breaker_threshold > 0)
+
+    if(!process_circuit_allows_restart(app_index))
     {
-        long now = get_monotonic_time();
-        
-        // Initialize window if first failure
-        if(app->window_start_time == 0)
-        {
-            app->window_start_time = now;
-            app->failure_count = 1;
-        }
-        else
-        {
-            // Check if window expired, reset if so
-            if(now - app->window_start_time >= app->circuit_breaker_window)
-            {
-                app->failure_count = 0;
-                app->window_start_time = now;
-                app->circuit_state = 0; // CLOSED
-            }
-            
-            // Check if circuit is OPEN
-            if(app->circuit_state == 1) // OPEN
-            {
-                // Check if HALF_OPEN transition is allowed (wait 2x window)
-                if(now - app->window_start_time >= (long)app->circuit_breaker_window * 2)
-                {
-                    app->circuit_state = 2; // HALF_OPEN
-                    app->failure_count = 0;
-                    LOGN("Circuit HALF_OPEN for %s, allowing one trial restart", app->name);
-                }
-                else
-                {
-                    LOGD("Circuit OPEN for %s (failures: %d, window: %ds), blocking restart",
-                         app->name, app->failure_count, (int)(now - app->window_start_time));
-                    return; // Don't restart
-                }
-            }
-            
-            // Increment failure count
-            app->failure_count++;
-            
-            // Check threshold
-            if(app->failure_count >= app->circuit_breaker_threshold)
-            {
-                app->circuit_state = 1; // OPEN
-                LOGE("Circuit OPEN for %s after %d failures in %ds window",
-                     app->name, app->failure_count, app->circuit_breaker_window);
-                hook_trigger(app_index, HOOK_EVENT_CIRCUIT_OPEN);
-                return; // Don't restart
-            }
-        }
+        return;
     }
-    
+
     // Check if restart should proceed based on backoff policy
     if(!should_restart_with_backoff(app_index))
     {
@@ -502,78 +657,23 @@ void process_restart(int app_index)
 
     if(!process_is_running(app_index))
     {
-        // Increment retry count on failure
+        // Increment retry count on failure. The failure itself is counted for the
+        // circuit-breaker when the main loop detects the dead process.
         app->retry_count++;
-        time_t now = (time_t)get_monotonic_time(); // checked wrapper (raw clock_gettime left ts uninitialized on failure)
-        app->last_failure_time = now;
+        app->last_failure_time = (time_t)get_monotonic_time(); // checked wrapper
         LOGE("Failed to start process %s (retry %d/%d)", app->name, app->retry_count, app->max_retries);
-
-        // Circuit-breaker: record failure time and check cooldown
-        if(app->circuit_breaker_threshold > 0)
-        {
-            app->last_failure_time = now;
-
-            // Check if circuit is OPEN (meaning we reached threshold)
-            if(app->circuit_state == 1) // OPEN
-            {
-                // Start cooldown period
-                if(!app->in_cooldown)
-                {
-                    app->in_cooldown = true;
-                    app->cooldown_start_time = now;
-                    app->cooldown_count++;
-                    app->cooldown_end_time = now + app->cooldown_period;
-                    LOGN("Cooldown started for %s (count: %d, period: %ds)",
-                         app->name, app->cooldown_count, app->cooldown_period);
-                    hook_trigger(app_index, HOOK_EVENT_COOLDOWN_START);
-                }
-
-                // Check if cooldown period expired
-                if(app->cooldown_period > 0 && now >= app->cooldown_end_time)
-                {
-                    app->in_cooldown = false;
-                    app->cooldown_start_time = 0;
-                    app->cooldown_end_time = 0;
-                    
-                    // Check if manual ack required
-                    if(app->cooldown_manual_ack_threshold > 0 &&
-                       app->cooldown_count >= app->cooldown_manual_ack_threshold)
-                    {
-                        LOGN("Cooldown %d for %s requires manual ack. Create 'resum%s' file to resume.",
-                             app->cooldown_count, app->name, app->name);
-                    }
-                    else
-                    {
-                        // Auto-resume: reset circuit state and continue
-                        app->circuit_state = 0; // CLOSED
-                        app->failure_count = 0;
-                        app->window_start_time = 0;
-                        LOGN("Cooldown expired for %s, auto-resuming",
-                             app->name);
-                    }
-                }
-            }
-        }
     }
     else
     {
-        // Reset retry count on success
+        // Reset retry count on success. Circuit-breaker state is intentionally NOT reset
+        // here: "process is running 1s after start" says nothing about a crash loop, and
+        // resetting on it meant the circuit could never open for an app that crashes later.
         app->retry_count = 0;
         app->last_failure_time = 0;
         // Use heartbeat module to update heartbeat time
         heartbeat_update_time(app_index);
-        LOGI("Process %s restarted successfully", app->name);
+        LOGN("Process %s restarted (PID %d)", app->name, app->pid);
         hook_trigger(app_index, HOOK_EVENT_APP_RESTART);
-
-        // Reset circuit-breaker on success
-        if(app->circuit_breaker_threshold > 0)
-        {
-            app->failure_count = 0;
-            app->circuit_state = 0; // CLOSED
-            app->window_start_time = 0;
-            app->cooldown_count = 0;
-            app->in_cooldown = false;
-        }
     }
 }
 
@@ -582,10 +682,18 @@ void process_resume(int app_index)
     Application_t *app = &apps_get_array()[app_index];
 
     LOGN("Manual ack received for %s, resuming operations", app->name);
-    process_restart(app_index);
 
-    // Clear the anti-flap state so the app is eligible to run again.
+    // Clear the anti-flap and backoff state BEFORE restarting: otherwise the still-open
+    // circuit blocks the restart that the operator just asked for.
     app->in_cooldown = false;
     app->cooldown_count = 0;
-    app->circuit_state = 0; // CLOSED
+    app->cooldown_start_time = 0;
+    app->cooldown_end_time = 0;
+    app->circuit_state = CIRCUIT_CLOSED;
+    app->failure_count = 0;
+    app->window_start_time = 0;
+    app->retry_count = 0;
+    app->last_failure_time = 0;
+
+    process_restart(app_index);
 }

@@ -74,6 +74,27 @@ void process_restart(int app_index);
 void process_resume(int app_index);
 
 /**
+    @brief Records one detected failure (crash, heartbeat or progress timeout) for the
+    circuit-breaker. Call exactly once per failure, not once per restart attempt.
+
+    May open the circuit (on_circuit_open hook) and start a cooldown (on_cooldown_start hook).
+
+    @param app_index Index of the application.
+*/
+void process_record_failure(int app_index);
+
+/**
+    @brief Circuit-breaker / cooldown gate for restarts.
+
+    Handles OPEN -> HALF_OPEN transitions (cooldown expiry, or 2x window without cooldown).
+    Exposed for unit testing; used by process_restart().
+
+    @param app_index Index of the application.
+    @return true if a restart may proceed now.
+*/
+bool process_circuit_allows_restart(int app_index);
+
+/**
     @brief Computes the exponential-backoff delay in seconds (clamped to 1 hour).
 
     Exposed for unit testing; used by the restart policy.

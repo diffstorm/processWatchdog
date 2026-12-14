@@ -2,6 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.7] - 2026-12-14
+
+### Fixed
+- **Hook failures were invisible**: `SIGCHLD` was set to `SIG_IGN`, so the kernel auto-reaped
+  hook children and `waitpid()` returned `ECHILD` instead of the exit status — a failing hook
+  never logged anything. `SIGCHLD` is now left at its default and children are reaped
+  explicitly (apps in `process_is_running()` / `process_kill()`, hooks in their worker thread).
+  `process_is_running()` reaps exited apps first, so a crashed app is never mistaken for a
+  running zombie; the app's exit status / signal is now logged.
+- **Long hook commands were silently broken**: inih's line limit was 200 characters (the
+  `INI_MAX_LINE` override in `config.c` never reached `ini.c`), so longer lines were split; the
+  tail of a webhook URL even parsed as a bogus `key:value` line and was ignored. The limit is
+  now 1200, hook commands may be up to 1023 characters (`MAX_HOOK_CMD_LENGTH`), and over-long
+  lines are rejected at startup.
+- **`on_crash` / `on_heartbeat_timeout` / `on_progress_timeout` fired every 500 ms** while a
+  restart was held back (backoff, `max_retries`, open circuit, cooldown), also inflating crash
+  statistics. Each failure is now reported (log, stats, hook, circuit-breaker) exactly once.
+- **Circuit-breaker never opened for crash loops**: a successful (re)start reset the failure
+  count, so an app that starts and then crashes kept resetting it. Failures now accumulate
+  within `circuit_breaker_window`; `HALF_OPEN` closes only after a trial run survives a window.
+- **Cooldown was unreachable** (and with it `on_cooldown_start` and manual ack): the cooldown
+  code sat behind an early return. Opening the circuit now starts the cooldown; expiry allows
+  a `HALF_OPEN` trial; the Nth consecutive cooldown waits for `resume<app>` / `k<app>`.
+- **`resume<app>` / `k<app>` restarted only on the next tick**: the restart was attempted
+  before the open circuit was cleared. State is now cleared first (including backoff).
+
+### Added
+- Hook stdout/stderr is captured (first 512 bytes) and logged with the result: completion at
+  NOTICE (heartbeat hooks at DEBUG), failures / signals / timeouts at WARNING.
+- `on_stop` is triggered for running apps on watchdog shutdown, and shutdown waits (up to
+  `hook_timeout`) for in-flight hooks to finish.
+- Integration tests: hook failure detection, long hook lines, over-long line rejection
+  (`-t hooks`), and the circuit-breaker / cooldown state machine (`-t anti_flap`).
+
 ## [1.4.6] - 2026-12-07
 
 ### Added

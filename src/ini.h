@@ -125,9 +125,12 @@ INI_API int ini_parse_string(const char *string, ini_handler handler, void *user
 #endif
 
 /*  Maximum line length for any line in INI file (stack or heap). Note that
-    this must be 3 more than the longest line (due to '\r', '\n', and '\0'). */
+    this must be 3 more than the longest line (due to '\r', '\n', and '\0').
+    processWatchdog: raised from the upstream default of 200 so that full-length
+    hook commands (MAX_HOOK_CMD_LENGTH) and app commands fit on one line. Longer
+    lines are rejected by config_parse_file() instead of being silently split. */
 #ifndef INI_MAX_LINE
-#define INI_MAX_LINE 200
+#define INI_MAX_LINE 1200
 #endif
 
 /*  Nonzero to allow heap line buffer to grow via realloc(), zero for a

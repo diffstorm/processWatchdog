@@ -73,7 +73,11 @@ int udp_start(int *socketfd, int port)
         return 1;
     }
 
-    signal(SIGCHLD, SIG_IGN);
+    // Keep SIGCHLD at its default disposition. Ignoring it makes the kernel auto-reap every
+    // child, so waitpid() can never report an exit status: hook failures were silently lost
+    // (ECHILD). Children are reaped explicitly instead: apps in process_is_running() /
+    // process_kill(), hooks in their own worker thread.
+    signal(SIGCHLD, SIG_DFL);
     // Ignore SIGPIPE trigged when sending data to an already closed socket.
     signal(SIGPIPE, SIG_IGN);
     LOGI("UDP server started on port %d", port);

@@ -325,10 +325,11 @@ circuit_breaker_window = 300
 
 **Behavior:**
 - Circuit starts `CLOSED`, accepts restarts
-- After `circuit_breaker_threshold` failures in window, circuit `OPEN`s
+- Each detected failure (crash, heartbeat timeout, progress timeout) counts once
+- After `circuit_breaker_threshold` failures in window, circuit `OPEN`s (`on_circuit_open` hook)
 - No restarts while `OPEN`
-- After `2x circuit_breaker_window`, circuit goes `HALF_OPEN`
-- One trial restart allowed; if success, resets to `CLOSED`
+- Without cooldown: after `2x circuit_breaker_window`, circuit goes `HALF_OPEN`
+- `HALF_OPEN` allows one trial run: if it fails within `circuit_breaker_window` the circuit re-opens, otherwise it returns to `CLOSED`
 
 #### Cooldown
 
@@ -344,9 +345,9 @@ cooldown_manual_ack_threshold = 3
 
 **Behavior:**
 - `cooldown_period = 0`: Disabled (no cooldown)
-- `cooldown_period > 0`: Wait period after circuit opens
+- `cooldown_period > 0`: Wait period after circuit opens (`on_cooldown_start` hook), then `HALF_OPEN` trial
 - `cooldown_manual_ack_threshold = 0`: Auto-resume after cooldown
-- `cooldown_manual_ack_threshold > 0`: Require manual ack after N cooldowns
+- `cooldown_manual_ack_threshold > 0`: The Nth consecutive cooldown requires a manual ack (`resume<app>` file or `k<app>` UDP command). The count resets once the app stays up for a full `circuit_breaker_window`.
 
 #### File Command for Manual Ack
 
@@ -1002,8 +1003,8 @@ Every triggered hook runs asynchronously in a **detached throwaway thread** that
 | :--- | :--- | :--- |
 | `on_start` | `start` | Application is started initially |
 | `on_restart` | `restart` | Application is restarted successfully |
-| `on_crash` | `crash` | Monitored process exits unexpectedly |
-| `on_stop` | `stop` | Application is stopped via file/UDP command |
+| `on_crash` | `crash` | Monitored process exits unexpectedly (once per crash) |
+| `on_stop` | `stop` | Application is stopped via file/UDP command or watchdog shutdown |
 | `on_heartbeat` | `heartbeat` | Heartbeat ping (`p<pid>`) is received |
 | `on_first_heartbeat` | `first_heartbeat` | First heartbeat is received after start/restart |
 | `on_heartbeat_timeout` | `heartbeat_timeout` | Application misses its heartbeat deadline |
@@ -1035,6 +1036,19 @@ heartbeat_interval = 15
 cmd = /usr/bin/python3 bot.py
 on_restart = logger -t watchdog "$WATCHDOG_APP restarted (pid=$WATCHDOG_PID)"
 ```
+
+### Logging and Troubleshooting
+
+- Every hook's stdout/stderr is captured (first 512 bytes) and written to the watchdog log:
+  - success: `Hook 'crash' for Bot completed | output: ...` (heartbeat hooks only at debug level)
+  - failure: `Hook 'crash' for Bot failed with exit status 7 | output: curl: (6) Could not resolve host ...`
+  - timeout: `Hook 'crash' for Bot timed out after 10s and was terminated`
+- Hook commands may be up to 1023 characters. A config line longer than the INI line limit
+  is rejected at startup instead of being silently truncated.
+- ` ;` (space + semicolon) starts an inline comment in the INI file, so `a ; b` is cut to `a`.
+  Use `a; b`, `a && b`, or put the logic in a script.
+- Hooks run via `/bin/sh -c` with stdin at `/dev/null`. Background processes started by a hook
+  should redirect their own output (the capture pipe is closed when the hook exits).
 
 ## Compilation
 A `Makefile` is included to compile the Process Watchdog application.

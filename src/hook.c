@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -51,7 +52,7 @@ static const hook_event_meta_t hook_event_table[HOOK_EVENT_COUNT] =
 
 typedef struct
 {
-    char cmd[MAX_APP_CMD_LENGTH];
+    char cmd[MAX_HOOK_CMD_LENGTH];
     char app_name[MAX_APP_NAME_LENGTH];
     char event_name[32];
     int pid;
@@ -63,6 +64,22 @@ typedef struct
 
 static pthread_mutex_t active_hooks_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int active_hooks = 0;
+static int failed_hooks = 0; // guarded by active_hooks_mutex
+
+static void failed_hooks_inc(void)
+{
+    pthread_mutex_lock(&active_hooks_mutex);
+    failed_hooks++;
+    pthread_mutex_unlock(&active_hooks_mutex);
+}
+
+int hook_failed_count(void)
+{
+    pthread_mutex_lock(&active_hooks_mutex);
+    int count = failed_hooks;
+    pthread_mutex_unlock(&active_hooks_mutex);
+    return count;
+}
 
 static void active_hooks_dec(void)
 {
@@ -170,13 +187,14 @@ static char **hook_build_envp(const hook_task_t *task, char env_buf[6][64])
     return envp;
 }
 
-static void hook_child_exec(char *cmd, char *const envp[])
+static void hook_child_exec(char *cmd, char *const envp[], int out_fd)
 {
     // Detach from parent's session/process group so signals to watchdog don't hit hooks,
     // and we can kill the entire hook process group on timeout.
     setsid();
 
-    // Redirect stdin to /dev/null and close all inherited FDs >= 3 (e.g. UDP socket).
+    // Redirect stdin to /dev/null; stdout/stderr go to the capture pipe so the hook's
+    // output (e.g. a curl or permission error) ends up in the watchdog log.
     int devnull = open("/dev/null", O_RDONLY);
 
     if(devnull >= 0)
@@ -189,6 +207,13 @@ static void hook_child_exec(char *cmd, char *const envp[])
         }
     }
 
+    if(out_fd >= 0)
+    {
+        dup2(out_fd, STDOUT_FILENO);
+        dup2(out_fd, STDERR_FILENO);
+    }
+
+    // Close all inherited FDs >= 3 (UDP socket, capture pipe ends, other hooks' pipes).
     int max_fd = (int)sysconf(_SC_OPEN_MAX);
 
     if(max_fd < 0)
@@ -211,6 +236,8 @@ static void hook_child_exec(char *cmd, char *const envp[])
     sigaction(SIGQUIT, &sa, NULL);
     sigaction(SIGUSR1, &sa, NULL);
     sigaction(SIGUSR2, &sa, NULL);
+    sigaction(SIGCHLD, &sa, NULL);
+    sigaction(SIGPIPE, &sa, NULL);
 
     // Async-signal-safe execve with prebuilt envp (no malloc/setenv after fork).
     char sh_arg[] = "sh";
@@ -218,6 +245,138 @@ static void hook_child_exec(char *cmd, char *const envp[])
     char *const argv[] = { sh_arg, c_arg, cmd, NULL };
     execve("/bin/sh", argv, envp);
     _exit(127);
+}
+
+typedef struct
+{
+    char buf[HOOK_OUTPUT_MAX + 1];
+    size_t len;
+    bool truncated;
+} hook_output_t;
+
+static void hook_close_fd(int *fd)
+{
+    if(*fd >= 0)
+    {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+// Reads whatever is currently available on the (non-blocking) capture pipe. Bytes past
+// HOOK_OUTPUT_MAX are discarded but still read, so a chatty hook never blocks on a full pipe.
+static void hook_drain_output(int fd, hook_output_t *out)
+{
+    if(fd < 0)
+    {
+        return;
+    }
+
+    char chunk[256];
+
+    for(;;)
+    {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+
+        if(n > 0)
+        {
+            for(ssize_t i = 0; i < n; i++)
+            {
+                if(out->len >= HOOK_OUTPUT_MAX)
+                {
+                    out->truncated = true;
+                    break;
+                }
+
+                unsigned char c = (unsigned char)chunk[i];
+                // Keep log lines single-line and printable.
+                out->buf[out->len++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' :
+                                       (c < 0x20 || c == 0x7f) ? '?' : (char)c;
+            }
+
+            continue;
+        }
+
+        if(n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        break; // EOF, EAGAIN or error
+    }
+
+    // Trim trailing blanks (typically the final newline).
+    while(out->len > 0 && out->buf[out->len - 1] == ' ')
+    {
+        out->len--;
+    }
+
+    out->buf[out->len] = '\0';
+}
+
+// Sleeps up to timeout_ms, waking early when the hook writes output (which is then drained).
+static void hook_wait_output(int fd, hook_output_t *out, int timeout_ms)
+{
+    if(fd < 0)
+    {
+        usleep((useconds_t)timeout_ms * 1000);
+        return;
+    }
+
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    int rc = poll(&pfd, 1, timeout_ms);
+
+    if(rc > 0)
+    {
+        if(pfd.revents & POLLIN)
+        {
+            hook_drain_output(fd, out);
+        }
+        else
+        {
+            // POLLHUP without data (all writers closed): poll would return immediately from
+            // now on, so sleep instead to avoid a busy loop until the child is reaped.
+            usleep((useconds_t)timeout_ms * 1000);
+        }
+    }
+}
+
+// Heartbeat hooks fire on every ping; keep their success lines out of the normal log.
+static bool hook_is_noisy_event(const char *event_name)
+{
+    return 0 == strcmp(event_name, hook_event_name(HOOK_EVENT_HEARTBEAT));
+}
+
+static void hook_log_result(const hook_task_t *task, int status, const hook_output_t *out)
+{
+    const char *sep = out->len ? " | output: " : "";
+    const char *trunc = out->truncated ? " [truncated]" : "";
+
+    if(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+    {
+        if(hook_is_noisy_event(task->event_name))
+        {
+            LOGD("Hook '%s' for %s completed%s%s%s",
+                 task->event_name, task->app_name, sep, out->buf, trunc);
+        }
+        else
+        {
+            LOGN("Hook '%s' for %s completed%s%s%s",
+                 task->event_name, task->app_name, sep, out->buf, trunc);
+        }
+    }
+    else if(WIFEXITED(status))
+    {
+        failed_hooks_inc();
+        LOGW("Hook '%s' for %s failed with exit status %d%s%s%s",
+             task->event_name, task->app_name, WEXITSTATUS(status), sep, out->buf, trunc);
+    }
+    else if(WIFSIGNALED(status))
+    {
+        failed_hooks_inc();
+        LOGW("Hook '%s' for %s killed by signal %d%s%s%s",
+             task->event_name, task->app_name, WTERMSIG(status), sep, out->buf, trunc);
+    }
 }
 
 static void *hook_thread_worker(void *arg)
@@ -234,12 +393,25 @@ static void *hook_thread_worker(void *arg)
         return NULL;
     }
 
+    // Capture pipe for the hook's stdout/stderr. Failure is not fatal: the hook still runs,
+    // its output just goes to the watchdog's own stdout/stderr as before.
+    int pipefd[2] = { -1, -1 };
+
+    if(pipe(pipefd) != 0)
+    {
+        LOGW("Hook '%s' for %s: output capture unavailable: %s",
+             task->event_name, task->app_name, strerror(errno));
+        pipefd[0] = pipefd[1] = -1;
+    }
+
     pid_t pid = fork();
 
     if(pid < 0)
     {
         LOGE("Hook '%s' for %s fork failed: %s",
              task->event_name, task->app_name, strerror(errno));
+        hook_close_fd(&pipefd[0]);
+        hook_close_fd(&pipefd[1]);
         free(envp);
         free(task);
         active_hooks_dec();
@@ -249,10 +421,24 @@ static void *hook_thread_worker(void *arg)
     if(pid == 0)
     {
         // Child process: async-signal-safe path only until execve/_exit.
-        hook_child_exec(task->cmd, envp);
+        hook_child_exec(task->cmd, envp, pipefd[1]);
     }
 
     free(envp);
+    hook_close_fd(&pipefd[1]); // parent keeps only the read end
+
+    if(pipefd[0] >= 0)
+    {
+        int flags = fcntl(pipefd[0], F_GETFL, 0);
+
+        if(flags >= 0)
+        {
+            fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+
+    hook_output_t out;
+    memset(&out, 0, sizeof(out));
 
     // Parent (throwaway thread): wait for child with timeout so stuck scripts are reaped.
     long deadline = get_monotonic_time() + (long)task->timeout_sec;
@@ -266,17 +452,8 @@ static void *hook_thread_worker(void *arg)
         if(rc == pid)
         {
             reaped = true;
-
-            if(WIFEXITED(status) && WEXITSTATUS(status) != 0)
-            {
-                LOGW("Hook '%s' for %s exited with status %d",
-                     task->event_name, task->app_name, WEXITSTATUS(status));
-            }
-            else if(WIFSIGNALED(status))
-            {
-                LOGW("Hook '%s' for %s killed by signal %d",
-                     task->event_name, task->app_name, WTERMSIG(status));
-            }
+            hook_drain_output(pipefd[0], &out);
+            hook_log_result(task, status, &out);
         }
         else if(rc < 0)
         {
@@ -285,20 +462,18 @@ static void *hook_thread_worker(void *arg)
                 continue;
             }
 
-            if(errno != ECHILD)
-            {
-                LOGE("Hook '%s' for %s waitpid failed: %s",
-                     task->event_name, task->app_name, strerror(errno));
-            }
-
+            // ECHILD means someone else reaped the child (e.g. SIGCHLD set to SIG_IGN by an
+            // embedding process): the hook ran but its exit status is unknown.
+            hook_drain_output(pipefd[0], &out);
+            LOGW("Hook '%s' for %s finished, exit status unavailable: %s%s%s",
+                 task->event_name, task->app_name, strerror(errno),
+                 out.len ? " | output: " : "", out.buf);
             reaped = true;
         }
         else
         {
             if(get_monotonic_time() >= deadline)
             {
-                LOGW("Hook '%s' for %s timed out after %ds, terminating",
-                     task->event_name, task->app_name, task->timeout_sec);
                 // Kill the hook's process group (-pid, since child called setsid).
                 kill(-pid, SIGTERM);
                 usleep(200000);
@@ -312,15 +487,21 @@ static void *hook_thread_worker(void *arg)
                     }
                 }
 
+                hook_drain_output(pipefd[0], &out);
+                failed_hooks_inc();
+                LOGW("Hook '%s' for %s timed out after %ds and was terminated%s%s",
+                     task->event_name, task->app_name, task->timeout_sec,
+                     out.len ? " | output: " : "", out.buf);
                 reaped = true;
             }
             else
             {
-                usleep(50000);
+                hook_wait_output(pipefd[0], &out, 50);
             }
         }
     }
 
+    hook_close_fd(&pipefd[0]);
     free(task);
     active_hooks_dec();
     return NULL;
@@ -400,4 +581,20 @@ void hook_trigger(int app_index, hook_event_t event)
     }
 
     LOGD("Hook '%s' triggered for %s", hook_event_name(event), app->name);
+}
+
+bool hook_wait_idle(int timeout_ms)
+{
+    for(int waited = 0; hook_active_count() > 0; waited += 50)
+    {
+        if(waited >= timeout_ms)
+        {
+            LOGW("%d hook(s) still running at shutdown", hook_active_count());
+            return false;
+        }
+
+        usleep(50000);
+    }
+
+    return true;
 }
