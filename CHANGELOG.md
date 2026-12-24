@@ -2,6 +2,55 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.9] - 2026-12-24
+
+### Fixed
+- **`f_read()` 1-byte out-of-bounds write**: reading an exact-size buffer (used by
+  `stats_read_from_file()`) wrote a trailing `'\0'` one byte past the buffer end, corrupting
+  the adjacent `Statistic_t` slot or overflowing the global `stats[]` array at `MAX_APPS - 1`.
+- **Network command buffer over-read (ASan stack-buffer-overflow)**: `cmd_parse_network()`
+  logged raw `data` with `%s` and copied app names with unbounded `strncpy()` on non-NUL-terminated
+  buffers; all log calls now use `%.*s`, name copies are bounded to `length`, and hex dump bytes
+  are cast to `unsigned char`.
+- **CPU usage `/proc/<pid>/stat` off-by-one**: `get_process_cpu_usage()` incremented its field
+  counter before checking, summing field 13 (`cmajflt`) instead of field 17 (`cstime`). Now
+  uses the unified `read_proc_stat()` / `parse_proc_stat_line()` parser and checks
+  `clock_gettime(CLOCK_MONOTONIC)` return status.
+- **Post-fork child safety**: `process_start()` no longer logs (`LOGD`/`LOGE`, which lock a
+  non-recursive mutex shared with hook threads) or calls `exit()` in the forked child; it now
+  uses the async-signal-safe `process_prepare_child()` (including resetting `SIGCHLD`/`SIGPIPE`)
+  and `_exit(EXIT_FAILURE)`.
+- **`run_command()` safety**: added `argv` bounds check and empty-command guard before `execv()`.
+- **`toLower()` / `format_timestamp()` edge cases**: added `(unsigned char)` cast and `NULL`
+  guard in `toLower()`, and explicit NUL-termination when `strftime()` returns `0`.
+- **UDP `start` consistency**: `NET_CMD_START` now shares `action_start_app()` with file/auto
+  starts so `stats_started_at()` and start logs are recorded consistently.
+
+### Changed
+- **Unified duplicated logic across modules**:
+  - Shared `circuit_state_t` enum (`CIRCUIT_CLOSED`/`OPEN`/`HALF_OPEN`), `process_cooldown_ack_required()`,
+    and `find_app_by_name()` across `apps`, `config`, `process`, `status`, `main`, and `test`.
+  - Consolidated failure reporting (`handle_app_failure()`), lifecycle actions (`action_*_app()`),
+    and status replies (`send_status_response()`) in `main.c`.
+  - Consolidated `log.c` file write/rotation into `log_write_to_file()`, timestamp formatting into
+    `format_timestamp()`, `/proc/<pid>/stat` reading into `read_proc_stat()` / `parse_proc_stat_line()`,
+    post-fork child preparation into `process_prepare_child()`, and `SIGTERM`→`SIGKILL`+reap into
+    `process_terminate_pid()`.
+  - Decoupled `MAX_PATH_LENGTH` (`1024`) and `UDP_BUF_SIZE` (`1024`) from `MAX_CMD_LENGTH`.
+- **Periodic intervals use monotonic clock**: `main.c` `uptime` (1-min resource sampling, 15-min
+  stats flush, interval periodic reboot) switched from `time(NULL)` to `get_monotonic_time()` so
+  NTP/system clock jumps cannot skew intervals (`REBOOT_MODE_DAILY_TIME` remains wall-clock).
+- **`progress_timeout` validation**: moved to post-parse in `config.c` (key-order independent) and
+  changed to warn-only without silently mutating the configured value at runtime; updated `README.md`.
+
+### Added
+- **CI sanitizers gate**: added an ASan + UBSan job running both GTest (`ctest`) and `-t all`
+  integration tests, and gated the `release` job on `[build, gtest, sanitizers]`.
+- **Expanded test coverage**: added GTest unit tests (`ControlCommandNameTruncation`, `ToLower`,
+  `TimestampFormat`, `MonotonicAndProcessStartTime`, `FileReadWriteExactSizeNoOverflow`,
+  `ParseProcStatLine`) and `-t all` integration tests (`filecmd`, `stats`, `process_lifecycle`
+  graceful `SIGTERM` + `SIGKILL` fallback, `hook_timeout`).
+
 ## [1.4.8] - 2026-12-24
 
 ### Changed

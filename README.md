@@ -79,9 +79,9 @@ The **progress signal** feature detects this stagnation by requiring the process
 The watchdog tracks the time since the last progress signal. If `progress_timeout` is exceeded, the process is restarted.
 
 **Best Practices:**
-- Progress timeout should be > heartbeat interval (auto-adjusted if needed)
+- Progress timeout should be > heartbeat interval (logs a warning at load time if not)
 - Reasonable values: 60-3600 seconds (1 minute to 1 hour)
-- Maximum allowed: 7 days (604800 seconds)
+- Recommended maximum: 7 days (604800 seconds; larger values log a warning)
 
 ### Configuration
 Add `progress_timeout` to your app section:
