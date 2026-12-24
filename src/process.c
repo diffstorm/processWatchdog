@@ -112,50 +112,144 @@ static bool should_restart_with_backoff(int app_index)
     return true;
 }
 
-/**
-    @brief Terminates and reaps a child whose identity could not be verified.
-*/
-static void terminate_unverified_child(pid_t pid, const char *name)
+void process_prepare_child(void)
 {
-    int status;
+    // Detach from parent's session/process group so signals to watchdog don't hit children,
+    // and hook timeouts can signal the entire child process group (-pid).
+    setsid();
 
-    if(kill(pid, SIGTERM) < 0 && errno != ESRCH)
+    // Close all inherited file descriptors >= 3 (UDP socket, capture pipes, etc.).
+    int max_fd = (int)sysconf(_SC_OPEN_MAX);
+
+    if(max_fd < 0)
     {
-        LOGE("Failed to terminate unverified process %s (PID %d): %s",
-             name, pid, strerror(errno));
+        max_fd = 1024;
     }
 
-    for(int attempt = 0; attempt < 10; attempt++)
+    for(int fd = 3; fd < max_fd; fd++)
     {
-        pid_t result = waitpid(pid, &status, WNOHANG);
+        close(fd);
+    }
 
-        if(result == pid || (result < 0 && errno == ECHILD))
+    // Reset watchdog signal handlers to default.
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR2, &sa, NULL);
+    sigaction(SIGCHLD, &sa, NULL);
+    sigaction(SIGPIPE, &sa, NULL);
+}
+
+bool process_terminate_pid(pid_t pid, bool is_group, int timeout_ms, int poll_ms)
+{
+    if(pid <= 0)
+    {
+        return true;
+    }
+
+    if(poll_ms <= 0)
+    {
+        poll_ms = 50;
+    }
+
+    if(timeout_ms < 0)
+    {
+        timeout_ms = 0;
+    }
+
+    pid_t target = is_group ? -pid : pid;
+
+    if(kill(target, SIGTERM) < 0 && errno != ESRCH)
+    {
+        LOGE("Failed to send SIGTERM to PID %d: %s", (int)pid, strerror(errno));
+    }
+
+    int status = 0;
+
+    for(int elapsed = 0; ; elapsed += poll_ms)
+    {
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+
+        if(rc == pid)
         {
-            return;
+            return true;
         }
 
-        if(result < 0 && errno != EINTR)
+        if(rc < 0)
         {
-            LOGE("Failed to wait for unverified process %s (PID %d): %s",
-                 name, pid, strerror(errno));
-            return;
+            if(errno == EINTR)
+            {
+                continue;
+            }
+
+            if(errno == ECHILD)
+            {
+                // Already reaped (or SIGCHLD=SIG_IGN): done if gone, else keep polling until timeout.
+                if(kill(pid, 0) < 0 && errno == ESRCH)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                LOGE("Failed to wait for PID %d: %s", (int)pid, strerror(errno));
+                break;
+            }
         }
 
-        usleep(100000);
+        if(elapsed >= timeout_ms)
+        {
+            break;
+        }
+
+        int step_ms = (timeout_ms - elapsed < poll_ms) ? (timeout_ms - elapsed) : poll_ms;
+        usleep((useconds_t)step_ms * 1000);
     }
 
-    LOGE("Unverified process %s (PID %d) did not stop; sending SIGKILL", name, pid);
-
-    if(kill(pid, SIGKILL) < 0 && errno != ESRCH)
+    // Graceful shutdown timed out: escalate to SIGKILL and reap.
+    if(kill(target, SIGKILL) < 0 && errno != ESRCH)
     {
-        LOGE("Failed to kill unverified process %s (PID %d): %s",
-             name, pid, strerror(errno));
+        LOGE("Failed to send SIGKILL to PID %d: %s", (int)pid, strerror(errno));
     }
 
-    while(waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    for(int attempt = 0; attempt < 20; attempt++)
     {
-        // Retry interrupted waits so the child is reaped before returning.
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+
+        if(rc == pid)
+        {
+            return true;
+        }
+
+        if(rc < 0)
+        {
+            if(errno == EINTR)
+            {
+                continue;
+            }
+
+            if(errno == ECHILD)
+            {
+                if(kill(pid, 0) < 0 && errno == ESRCH)
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        usleep(50000);
     }
+
+    return false;
 }
 
 bool process_is_running(int app_index)
@@ -264,37 +358,10 @@ void process_start(int app_index)
     }
     else if(pid == 0)
     {
-        // Child process
-        // Create new session to detach from parent's terminal/process group
-        // The child processes should be started in their own process group so they don't receive signals meant for the watchdog
-        setsid();
-        // Close inherited file descriptors (except stdin/stdout/stderr)
-        int max_fd = (int)sysconf(_SC_OPEN_MAX);
-
-        if(max_fd < 0)
-        {
-            max_fd = 1024; // Fallback if sysconf fails
-        }
-
-        for(int fd = 3; fd < max_fd; fd++)
-        {
-            close(fd);
-        }
-
-        // Reset signals to default
-        struct sigaction sa;
-        sa.sa_handler = SIG_DFL;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
-        sigaction(SIGQUIT, &sa, NULL);
-        sigaction(SIGUSR1, &sa, NULL);
-        sigaction(SIGUSR2, &sa, NULL);
-        LOGD("Starting the process %s with CMD : %s", apps[app_index].name, apps[app_index].cmd);
+        // Child process: stay async-signal-safe after fork (no LOG* mutex locks or exit()).
+        process_prepare_child();
         run_command(apps[app_index].cmd);
-        LOGE("Process %s stopped running", apps[app_index].name);
-        exit(EXIT_FAILURE); // exit child process
+        _exit(EXIT_FAILURE);
     }
     else
     {
@@ -319,7 +386,7 @@ void process_start(int app_index)
         {
             LOGE("Failed to verify identity for process %s (PID %d); terminating it",
                  apps[app_index].name, pid);
-            terminate_unverified_child(pid, apps[app_index].name);
+            process_terminate_pid(pid, false, 1000, 100);
             apps[app_index].started = false;
             apps[app_index].first_heartbeat = false;
             apps[app_index].pid = 0;
@@ -337,7 +404,6 @@ void process_start(int app_index)
 void process_kill(int app_index)
 {
     Application_t *apps = apps_get_array();
-    bool killed = false;
     int stop_timeout = apps[app_index].stop_timeout;
     LOGD("Killing process %s with timeout %d seconds", apps[app_index].name, stop_timeout);
 
@@ -346,93 +412,12 @@ void process_kill(int app_index)
         return;
     }
 
-    if(kill(apps[app_index].pid, SIGTERM) < 0 && errno != ESRCH)
-    {
-        LOGE("Failed to terminate process %s, error: %d - %s", apps[app_index].name, errno, strerror(errno));
-    }
-
-    int status;
-    int max_wait = stop_timeout; // Use configurable timeout
-    LOGD("Waiting for the process %s for up to %d seconds", apps[app_index].name, stop_timeout);
-
-    do
-    {
-        sleep(1);
-        int ret = waitpid(apps[app_index].pid, &status, WNOHANG | WUNTRACED | WCONTINUED);
-
-        if(ret == 0)
-        {
-            LOGD("Process %s is still running", apps[app_index].name);
-        }
-        else if(ret < 0)
-        {
-            if(errno == ECHILD)
-            {
-                LOGD("Process %s already terminated", apps[app_index].name);
-                max_wait = 0;
-            }
-            else
-            {
-                LOGE("Failed to wait for process %s, error: %d - %s", apps[app_index].name, errno, strerror(errno));
-            }
-        }
-        else if(ret > 0)
-        {
-            if(WIFEXITED(status))
-            {
-                LOGD("Process %s exited, status=%d", apps[app_index].name, WEXITSTATUS(status));
-                max_wait = 0;
-            }
-            else if(WIFSIGNALED(status))
-            {
-                LOGD("Process %s killed by signal %d", apps[app_index].name, WTERMSIG(status));
-                max_wait = 0;
-            }
-            else if(WIFSTOPPED(status))
-            {
-                LOGD("Process %s stopped by signal %d", apps[app_index].name, WSTOPSIG(status));
-                max_wait = 0;
-            }
-        }
-
-        max_wait--;
-    }
-    while(max_wait > 0);
-
-    if(process_is_running(app_index))
-    {
-        LOGD("Sending SIGKILL to process %s", apps[app_index].name);
-
-        if(kill(apps[app_index].pid, SIGKILL) < 0 && errno != ESRCH)
-        {
-            LOGE("Failed to kill process %s, error: %d - %s", apps[app_index].name, errno, strerror(errno));
-        }
-        else
-        {
-            LOGI("Process %s killed", apps[app_index].name);
-
-            // SIGKILL delivery is asynchronous: give the kernel a moment, and let
-            // process_is_running() reap the zombie, before declaring failure.
-            for(int attempt = 0; attempt < 20; attempt++)
-            {
-                if(!process_is_running(app_index))
-                {
-                    killed = true;
-                    break;
-                }
-
-                usleep(50000);
-            }
-        }
-    }
-    else
-    {
-        LOGI("Process %s terminated", apps[app_index].name);
-        killed = true;
-    }
+    int clamped_sec = (stop_timeout <= 0) ? 0 : (stop_timeout > 3600 ? 3600 : stop_timeout);
+    bool killed = process_terminate_pid((pid_t)apps[app_index].pid, false, clamped_sec * 1000, 100);
 
     if(killed)
     {
+        LOGI("Process %s terminated", apps[app_index].name);
         apps[app_index].started = false;
         apps[app_index].first_heartbeat = false;
         apps[app_index].pid = 0;

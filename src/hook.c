@@ -12,6 +12,7 @@
 #include "hook.h"
 #include "apps.h"
 #include "log.h"
+#include "process.h"
 #include "utils.h"
 
 #include <errno.h>
@@ -189,22 +190,13 @@ static char **hook_build_envp(const hook_task_t *task, char env_buf[6][64])
 
 static void hook_child_exec(char *cmd, char *const envp[], int out_fd)
 {
-    // Detach from parent's session/process group so signals to watchdog don't hit hooks,
-    // and we can kill the entire hook process group on timeout.
-    setsid();
-
-    // Redirect stdin to /dev/null; stdout/stderr go to the capture pipe so the hook's
-    // output (e.g. a curl or permission error) ends up in the watchdog log.
+    // Redirect stdin to /dev/null; stdout/stderr go to the capture pipe BEFORE
+    // process_prepare_child() closes all FDs >= 3 (including out_fd and devnull).
     int devnull = open("/dev/null", O_RDONLY);
 
     if(devnull >= 0)
     {
         dup2(devnull, STDIN_FILENO);
-
-        if(devnull > STDERR_FILENO)
-        {
-            close(devnull);
-        }
     }
 
     if(out_fd >= 0)
@@ -213,31 +205,8 @@ static void hook_child_exec(char *cmd, char *const envp[], int out_fd)
         dup2(out_fd, STDERR_FILENO);
     }
 
-    // Close all inherited FDs >= 3 (UDP socket, capture pipe ends, other hooks' pipes).
-    int max_fd = (int)sysconf(_SC_OPEN_MAX);
-
-    if(max_fd < 0)
-    {
-        max_fd = 1024;
-    }
-
-    for(int fd = 3; fd < max_fd; fd++)
-    {
-        close(fd);
-    }
-
-    // Reset watchdog signal handlers to default.
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = SIG_DFL;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGQUIT, &sa, NULL);
-    sigaction(SIGUSR1, &sa, NULL);
-    sigaction(SIGUSR2, &sa, NULL);
-    sigaction(SIGCHLD, &sa, NULL);
-    sigaction(SIGPIPE, &sa, NULL);
+    // Async-signal-safe session detach, FD >= 3 close, and signal handler reset.
+    process_prepare_child();
 
     // Async-signal-safe execve with prebuilt envp (no malloc/setenv after fork).
     char sh_arg[] = "sh";
@@ -475,17 +444,7 @@ static void *hook_thread_worker(void *arg)
             if(get_monotonic_time() >= deadline)
             {
                 // Kill the hook's process group (-pid, since child called setsid).
-                kill(-pid, SIGTERM);
-                usleep(200000);
-
-                if(waitpid(pid, &status, WNOHANG) == 0)
-                {
-                    kill(-pid, SIGKILL);
-
-                    while(waitpid(pid, &status, 0) < 0 && errno == EINTR)
-                    {
-                    }
-                }
+                process_terminate_pid(pid, true, 200, 50);
 
                 hook_drain_output(pipefd[0], &out);
                 failed_hooks_inc();

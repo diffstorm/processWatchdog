@@ -17,6 +17,7 @@
 #define PROCESS_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 
 /**
     @brief Checks if the specified application is currently running.
@@ -112,5 +113,26 @@ bool process_cooldown_ack_required(int app_index);
     @return Delay in seconds, in [0, 3600].
 */
 int calculate_backoff_delay(int retry_count, int base_delay);
+
+/**
+    @brief Async-signal-safe post-fork child preparation shared by managed apps and hooks.
+
+    Detaches from the parent session/process group (setsid), closes all inherited file
+    descriptors >= 3, and resets watchdog signal handlers to SIG_DFL. Must only be called
+    in a forked child process before exec; must remain strictly async-signal-safe.
+*/
+void process_prepare_child(void);
+
+/**
+    @brief Sends SIGTERM to a process (or its process group), polls until reaped or timeout_ms
+    elapses, and escalates to SIGKILL + reap if still alive.
+
+    @param pid Child process ID to terminate and reap.
+    @param is_group If true, signals the process group (-pid); otherwise signals pid.
+    @param timeout_ms Graceful shutdown wait budget in milliseconds before SIGKILL.
+    @param poll_ms Polling interval in milliseconds during graceful wait.
+    @return true if the process terminated and was reaped, false otherwise.
+*/
+bool process_terminate_pid(pid_t pid, bool is_group, int timeout_ms, int poll_ms);
 
 #endif // PROCESS_H
