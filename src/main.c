@@ -95,20 +95,16 @@ void parse_commands(char *data, int length, int socket)
 
         case NET_CMD_START:
         {
-            for(int i = 0; i < get_app_count(); i++)
-            {
-                if(0 == strncmp(get_app_name(i), cmd.app_name, MAX_APP_NAME_LENGTH - 1))
-                {
-                    if(!process_is_started(i))
-                    {
-                        process_start(i);
-                        filecmd_remove_start(i);
+            int i = find_app_by_name(cmd.app_name);
 
-                        if(process_is_started(i))
-                        {
-                            hook_trigger(i, HOOK_EVENT_APP_START);
-                        }
-                    }
+            if(i >= 0 && !process_is_started(i))
+            {
+                process_start(i);
+                filecmd_remove_start(i);
+
+                if(process_is_started(i))
+                {
+                    hook_trigger(i, HOOK_EVENT_APP_START);
                 }
             }
         }
@@ -116,42 +112,36 @@ void parse_commands(char *data, int length, int socket)
 
         case NET_CMD_STOP:
         {
-            for(int i = 0; i < get_app_count(); i++)
+            int i = find_app_by_name(cmd.app_name);
+
+            if(i >= 0 && process_is_running(i))
             {
-                if(0 == strncmp(get_app_name(i), cmd.app_name, MAX_APP_NAME_LENGTH - 1))
-                {
-                    if(process_is_running(i))
-                    {
-                        process_kill(i);
-                        filecmd_create_stop(i);
-                        hook_trigger(i, HOOK_EVENT_APP_STOP);
-                    }
-                }
+                process_kill(i);
+                filecmd_create_stop(i);
+                hook_trigger(i, HOOK_EVENT_APP_STOP);
             }
         }
         break;
 
         case NET_CMD_RESTART:
         {
-            for(int i = 0; i < get_app_count(); i++)
+            int i = find_app_by_name(cmd.app_name);
+
+            if(i >= 0)
             {
-                if(0 == strncmp(get_app_name(i), cmd.app_name, MAX_APP_NAME_LENGTH - 1))
-                {
-                    process_restart(i);
-                    filecmd_remove_restart(i);
-                }
+                process_restart(i);
+                filecmd_remove_restart(i);
             }
         }
         break;
 
         case NET_CMD_RESUME:
         {
-            for(int i = 0; i < get_app_count(); i++)
+            int i = find_app_by_name(cmd.app_name);
+
+            if(i >= 0)
             {
-                if(0 == strncmp(get_app_name(i), cmd.app_name, MAX_APP_NAME_LENGTH - 1))
-                {
-                    process_resume(i);
-                }
+                process_resume(i);
             }
         }
         break;
@@ -169,14 +159,18 @@ void parse_commands(char *data, int length, int socket)
 
             // Empty or "*" name => reply for every app; otherwise the single named app.
             bool all = (cmd.app_name[0] == '\0' || 0 == strcmp(cmd.app_name, "*"));
+            int target = all ? -1 : find_app_by_name(cmd.app_name);
 
-            for(int i = 0; i < get_app_count(); i++)
+            if(!all && target < 0)
             {
-                if(!all && 0 != strncmp(get_app_name(i), cmd.app_name, MAX_APP_NAME_LENGTH - 1))
-                {
-                    continue;
-                }
+                break;
+            }
 
+            int start = all ? 0 : target;
+            int end = all ? get_app_count() : target + 1;
+
+            for(int i = start; i < end; i++)
+            {
                 char response[256];
                 if(build_status_json(i, response, sizeof(response)) < 0)
                 {
@@ -444,7 +438,7 @@ int main(int argc, char *argv[])
     }
 
     // data buffer
-    char data[MAX_APP_CMD_LENGTH];
+    char data[UDP_BUF_SIZE];
     int length;
     // Start UDP server
     int socket;
@@ -517,11 +511,11 @@ int main(int argc, char *argv[])
                                  app->heartbeat_interval + 10);
                             app->progress_timeout = app->heartbeat_interval + 10;
                         }
-                        else if(app->progress_timeout > 7 * 24 * 3600) // 7 days
+                        else if(app->progress_timeout > MAX_PROGRESS_TIMEOUT_SEC) // 7 days
                         {
                             LOGW("Progress timeout %ds > 7 days for %s, capping at 7 days",
                                  app->progress_timeout, app->name);
-                            app->progress_timeout = 7 * 24 * 3600;
+                            app->progress_timeout = MAX_PROGRESS_TIMEOUT_SEC;
                         }
 
                         long now = get_monotonic_time();

@@ -461,13 +461,16 @@ void process_kill(int app_index)
       HALF_OPEN : one trial run. A failure within circuit_breaker_window re-opens the circuit;
                   a trial that survives the window closes it (evaluated at the next failure).
 */
-#define CIRCUIT_CLOSED    0
-#define CIRCUIT_OPEN      1
-#define CIRCUIT_HALF_OPEN 2
-
-static bool cooldown_ack_required(const Application_t *app)
+bool process_cooldown_ack_required(int app_index)
 {
-    return app->cooldown_period > 0 && app->cooldown_manual_ack_threshold > 0 &&
+    if(app_index < 0 || app_index >= get_app_count())
+    {
+        return false;
+    }
+
+    const Application_t *app = &apps_get_array()[app_index];
+    return app->in_cooldown && app->cooldown_period > 0 &&
+           app->cooldown_manual_ack_threshold > 0 &&
            app->cooldown_count >= app->cooldown_manual_ack_threshold;
 }
 
@@ -488,7 +491,7 @@ static void circuit_open(int app_index, long now)
         app->cooldown_start_time = now;
         app->cooldown_end_time = now + app->cooldown_period;
 
-        if(cooldown_ack_required(app))
+        if(process_cooldown_ack_required(app_index))
         {
             // File commands are lower-case (see filecmd.c get_file_name).
             char lname[MAX_APP_NAME_LENGTH];
@@ -584,7 +587,7 @@ bool process_circuit_allows_restart(int app_index)
 
     if(app->in_cooldown)
     {
-        if(cooldown_ack_required(app))
+        if(process_cooldown_ack_required(app_index))
         {
             LOGD("Process %s waiting for manual ack", app->name);
             return false;

@@ -36,11 +36,25 @@
 #define MAX_APPS 10 /**< Maximum supported number of applications. */
 #endif
 #define MAX_APP_CMD_LENGTH MAX_CMD_LENGTH /**< Maximum length of the command to start an application. */
+#define MAX_PATH_LENGTH MAX_CMD_LENGTH /**< Maximum length of a configuration file path. */
+#define UDP_BUF_SIZE MAX_CMD_LENGTH /**< Maximum UDP receive buffer size. */
 #define MAX_APP_NAME_LENGTH 32 /**< Maximum length of an application name. */
 #define MAX_WAIT_PROCESS_START 5 /**< Maximum time to wait for a process to start running (seconds). */
 #define MAX_WAIT_PROCESS_TERMINATION 30 /**< Maximum time to wait for a process to terminate (seconds). */
+#define MAX_PROGRESS_TIMEOUT_SEC (7 * 24 * 3600) /**< Upper warning threshold for progress_timeout (7 days). */
 #define INI_FILE "config.ini" /**< Default ini file path. */
 #define UDP_PORT 12345 /**< Default udp port. */
+
+/**
+    @enum circuit_state_t
+    @brief Circuit-breaker state values stored in Application_t.circuit_state.
+*/
+typedef enum
+{
+    CIRCUIT_CLOSED = 0,
+    CIRCUIT_OPEN = 1,
+    CIRCUIT_HALF_OPEN = 2
+} circuit_state_t;
 
 /**
     @struct Application_t
@@ -96,7 +110,7 @@ typedef struct
 {
     int app_count; /**< Total number of applications found in the ini file. */
     int udp_port; /**< UDP port number specified in the ini file. */
-    char ini_file[MAX_APP_CMD_LENGTH]; /**< Path to the ini file. */
+    char ini_file[MAX_PATH_LENGTH]; /**< Path to the ini file. */
     time_t ini_last_modified_time; /**< Last modified time of the ini file. */
     time_t uptime; /**< System uptime in seconds. */
     RebootMode_t periodic_reboot; /**< Periodic reboot mode. */
@@ -129,6 +143,14 @@ void print_app(int i);
     @return Index of the application if found, -1 otherwise.
 */
 int find_pid(int pid);
+
+/**
+    @brief Finds the index of an application with the specified name.
+
+    @param name Application name to search for.
+    @return Index of the application if found, -1 otherwise.
+*/
+int find_app_by_name(const char *name);
 
 /**
     @brief Gets direct access to the applications array for other modules.
@@ -178,7 +200,7 @@ int get_udp_port();
     @brief Sets the path to the ini file.
 
     @param path Path to the ini file.
-    @return 0 if successful, -1 otherwise.
+    @return 0 if successful, 1 otherwise.
 */
 int set_ini_file(char *path);
 
@@ -192,7 +214,7 @@ bool is_ini_updated();
 /**
     @brief Reads the information from the ini file and fills the Application_t structures accordingly.
 
-    @return 0 if successful, -1 otherwise.
+    @return 0 if successful, 1 otherwise.
 */
 int read_ini_file();
 

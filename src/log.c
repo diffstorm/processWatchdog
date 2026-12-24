@@ -52,6 +52,38 @@ void syslog_mutex_unlock()
 
 #if DEBUG_LOG && (DEBUG_LOG_LEVEL_ERROR || DEBUG_LOG_LEVEL_WARNING || DEBUG_LOG_LEVEL_INFO || DEBUG_LOG_LEVEL_DEBUG)
 
+#if DEBUG_LOG_LEVEL_FILE
+// Must be called while syslog_lock is held.
+static void log_write_to_file(log_priority_t type, const char *out)
+{
+    if(type <= FILE_LOG_LEVEL)
+    {
+        static int file_check = 100;
+
+        if(--file_check <= 0)
+        {
+            file_check = 100;
+
+            if(f_exist(DEBUG_LOG_FILENAME))
+            {
+                if(f_size(DEBUG_LOG_FILENAME) > FILE_LOG_SIZE_MAX)
+                {
+                    f_rename(DEBUG_LOG_FILENAME, DEBUG_LOG_OLD_FILENAME);
+                }
+            }
+        }
+
+        FILE *fp = fopen(DEBUG_LOG_FILENAME, "a");
+
+        if(fp != NULL)
+        {
+            fprintf(fp, "%s", out);
+            fclose(fp);
+        }
+    }
+}
+#endif
+
 #if DEBUG_LOG_TABLE_VIEW
 // Info    <file_name>:<line>   <function_name>   Test message
 #define _LOG_FORMAT "[%s] %-10s %-20.20s %-24.24s %s\r\n"
@@ -133,33 +165,7 @@ void iLOG(const char *function, const char *location, log_priority_t type, const
 
     fflush(fp);
 #if DEBUG_LOG_LEVEL_FILE
-
-    if(type <= FILE_LOG_LEVEL)
-    {
-        static int file_check = 100;
-
-        if(--file_check <= 0)
-        {
-            file_check = 100;
-
-            if(f_exist(DEBUG_LOG_FILENAME))
-            {
-                if(f_size(DEBUG_LOG_FILENAME) > FILE_LOG_SIZE_MAX)
-                {
-                    f_rename(DEBUG_LOG_FILENAME, DEBUG_LOG_OLD_FILENAME);
-                }
-            }
-        }
-
-        fp = fopen(DEBUG_LOG_FILENAME, "a");
-
-        if(fp != NULL)
-        {
-            fprintf(fp, "%s", out);
-            fclose(fp);
-        }
-    }
-
+    log_write_to_file(type, out);
 #endif
     syslog_mutex_unlock();
 }
@@ -242,33 +248,7 @@ void iLOG(const char *function, const char *location, log_priority_t type, const
         fprintf(fp, "%s", out);
         fflush(fp);
 #if DEBUG_LOG_LEVEL_FILE
-
-        if(type <= FILE_LOG_LEVEL)
-        {
-            static int file_check = 100;
-
-            if(--file_check <= 0)
-            {
-                file_check = 100;
-
-                if(f_exist(DEBUG_LOG_FILENAME))
-                {
-                    if(f_size(DEBUG_LOG_FILENAME) > FILE_LOG_SIZE_MAX)
-                    {
-                        f_rename(DEBUG_LOG_FILENAME, DEBUG_LOG_OLD_FILENAME);
-                    }
-                }
-            }
-
-            fp = fopen(DEBUG_LOG_FILENAME, "a");
-
-            if(fp != NULL)
-            {
-                fprintf(fp, "%s", out);
-                fclose(fp);
-            }
-        }
-
+        log_write_to_file(type, out);
 #endif
         free(out);
     }

@@ -246,6 +246,15 @@ static int test_status_json(void)
         pass = 0;
     }
 
+    // Verify find_app_by_name() against the loaded live app table.
+    if(find_app_by_name("WithProgress") != 0 || find_app_by_name("Plain") != 1 ||
+       find_app_by_name("NoSuchApp") != -1 || find_app_by_name("") != -1 ||
+       find_app_by_name(NULL) != -1)
+    {
+        printf("status_json: find_app_by_name returned unexpected index\n");
+        pass = 0;
+    }
+
     return pass ? 0 : 1;
 }
 
@@ -482,13 +491,14 @@ static int test_anti_flap(void)
     // Below the threshold: still closed, restarts allowed.
     process_record_failure(0);
     process_record_failure(0);
-    AF_CHECK(a->circuit_state == 0 && a->failure_count == 2, "expected CLOSED with 2 failures");
+    AF_CHECK(a->circuit_state == CIRCUIT_CLOSED && a->failure_count == 2, "expected CLOSED with 2 failures");
     AF_CHECK(process_circuit_allows_restart(0), "restart must be allowed while CLOSED");
 
     // Threshold reached: open + cooldown #1.
     process_record_failure(0);
-    AF_CHECK(a->circuit_state == 1, "circuit should be OPEN (state %d)", a->circuit_state);
+    AF_CHECK(a->circuit_state == CIRCUIT_OPEN, "circuit should be OPEN (state %d)", a->circuit_state);
     AF_CHECK(a->in_cooldown && a->cooldown_count == 1, "cooldown #1 should have started");
+    AF_CHECK(!process_cooldown_ack_required(0), "cooldown #1 must not require manual ack yet");
     AF_CHECK(!process_circuit_allows_restart(0), "restart must be blocked during cooldown");
 
     // Extra failures while open are not counted again.
@@ -498,11 +508,12 @@ static int test_anti_flap(void)
     // Cooldown expiry -> HALF_OPEN trial.
     a->cooldown_end_time = (time_t)(get_monotonic_time() - 1);
     AF_CHECK(process_circuit_allows_restart(0), "restart must be allowed after cooldown expiry");
-    AF_CHECK(a->circuit_state == 2 && !a->in_cooldown, "expected HALF_OPEN after cooldown");
+    AF_CHECK(a->circuit_state == CIRCUIT_HALF_OPEN && !a->in_cooldown, "expected HALF_OPEN after cooldown");
 
     // Trial fails quickly -> OPEN again, cooldown #2 which requires a manual ack.
     process_record_failure(0);
-    AF_CHECK(a->circuit_state == 1 && a->cooldown_count == 2, "failed trial should re-open (cooldown #2)");
+    AF_CHECK(a->circuit_state == CIRCUIT_OPEN && a->cooldown_count == 2, "failed trial should re-open (cooldown #2)");
+    AF_CHECK(process_cooldown_ack_required(0), "cooldown #2 must report manual ack required");
     a->cooldown_end_time = (time_t)(get_monotonic_time() - 1);
     AF_CHECK(!process_circuit_allows_restart(0), "cooldown #2 must wait for manual ack");
 
@@ -515,7 +526,7 @@ static int test_anti_flap(void)
     // Manual ack (state part of process_resume, without forking a process).
     a->in_cooldown = false;
     a->cooldown_count = 0;
-    a->circuit_state = 0;
+    a->circuit_state = CIRCUIT_CLOSED;
     a->failure_count = 0;
     a->window_start_time = 0;
     AF_CHECK(process_circuit_allows_restart(0), "restart must be allowed after manual ack");
@@ -527,13 +538,13 @@ static int test_anti_flap(void)
     {
         process_record_failure(0);
     }
-    AF_CHECK(a->circuit_state == 1 && !a->in_cooldown, "expected OPEN without cooldown");
+    AF_CHECK(a->circuit_state == CIRCUIT_OPEN && !a->in_cooldown, "expected OPEN without cooldown");
     AF_CHECK(!process_circuit_allows_restart(0), "restart must be blocked while OPEN");
     a->window_start_time = (time_t)(get_monotonic_time() - 2 * a->circuit_breaker_window);
-    AF_CHECK(process_circuit_allows_restart(0) && a->circuit_state == 2, "expected HALF_OPEN after 2x window");
+    AF_CHECK(process_circuit_allows_restart(0) && a->circuit_state == CIRCUIT_HALF_OPEN, "expected HALF_OPEN after 2x window");
     a->window_start_time = (time_t)(get_monotonic_time() - a->circuit_breaker_window);
     process_record_failure(0);
-    AF_CHECK(a->circuit_state == 0 && a->failure_count == 1, "stable trial should close the circuit");
+    AF_CHECK(a->circuit_state == CIRCUIT_CLOSED && a->failure_count == 1, "stable trial should close the circuit");
 
     memset(apps, 0, sizeof(Application_t) * MAX_APPS);
     memset(state, 0, sizeof(AppState_t));

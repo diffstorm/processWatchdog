@@ -69,13 +69,31 @@ int find_pid(int pid)
     return -1;
 }
 
+int find_app_by_name(const char *name)
+{
+    if(!name || name[0] == '\0')
+    {
+        return -1;
+    }
+
+    for(int i = 0; i < app_state.app_count; i++)
+    {
+        if(0 == strncmp(apps[i].name, name, MAX_APP_NAME_LENGTH - 1))
+        {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
 int read_ini_file()
 {
     // Use default ini file if not already set
     if(config_validate_file(app_state.ini_file))
     {
         LOGD("Using default ini file %s", INI_FILE);
-        snprintf(app_state.ini_file, MAX_APP_CMD_LENGTH, "%s", INI_FILE);
+        snprintf(app_state.ini_file, sizeof(app_state.ini_file), "%s", INI_FILE);
     }
 
     // Use the config module to parse the file
@@ -95,7 +113,7 @@ int set_ini_file(char *path)
         return 1;
     }
 
-    snprintf(app_state.ini_file, MAX_APP_CMD_LENGTH, "%s", path);
+    snprintf(app_state.ini_file, sizeof(app_state.ini_file), "%s", path);
     LOGD("INI file set to: %s", app_state.ini_file);
     return 0;
 }

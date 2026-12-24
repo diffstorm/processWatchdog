@@ -41,7 +41,7 @@ int build_status_json(int app_index, char *buf, size_t size)
     {
         status = "cooldown";
     }
-    else if(app->circuit_state == 1) // OPEN
+    else if(app->circuit_state == CIRCUIT_OPEN)
     {
         status = "circuit_open";
     }
@@ -54,11 +54,11 @@ int build_status_json(int app_index, char *buf, size_t size)
     const char *circuit;
     if(app->circuit_breaker_threshold > 0)
     {
-        if(app->circuit_state == 1)
+        if(app->circuit_state == CIRCUIT_OPEN)
         {
             circuit = "open";
         }
-        else if(app->circuit_state == 2)
+        else if(app->circuit_state == CIRCUIT_HALF_OPEN)
         {
             circuit = "half_open";
         }
@@ -72,8 +72,7 @@ int build_status_json(int app_index, char *buf, size_t size)
         circuit = "disabled";
     }
 
-    bool ack_required = app->in_cooldown && app->cooldown_manual_ack_threshold > 0 &&
-                        app->cooldown_count >= app->cooldown_manual_ack_threshold;
+    bool ack_required = process_cooldown_ack_required(app_index);
 
     // cooldown_end_time is monotonic (process.c), so compare against the monotonic clock.
     int cooldown_remaining = 0;

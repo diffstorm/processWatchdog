@@ -322,7 +322,7 @@ static int config_ini_handler(void *user, const char *section, const char *name,
             // Warn about unreasonable progress timeouts
             if(apps[index].progress_timeout > 0)
             {
-                if(apps[index].progress_timeout > 7 * 24 * 3600) // 7 days
+                if(apps[index].progress_timeout > MAX_PROGRESS_TIMEOUT_SEC) // 7 days
                 {
                     LOGW("Progress timeout %ds > 7 days for %s, consider using smaller value",
                          apps[index].progress_timeout, apps[index].name);
@@ -415,7 +415,7 @@ static int config_ini_handler(void *user, const char *section, const char *name,
 
 int config_validate_file(const char *ini_path)
 {
-    if(!ini_path || strlen(ini_path) == 0 || strlen(ini_path) >= MAX_APP_CMD_LENGTH)
+    if(!ini_path || strlen(ini_path) == 0 || strlen(ini_path) >= MAX_PATH_LENGTH)
     {
         return 1;
     }
@@ -490,7 +490,7 @@ int config_parse_file(const char *ini_path, Application_t *apps, int max_apps, A
         apps[i].last_failure_time = 0;
         
         // Initialize circuit-breaker
-        apps[i].circuit_state = 0; // CLOSED
+        apps[i].circuit_state = CIRCUIT_CLOSED;
         apps[i].failure_count = 0;
         apps[i].window_start_time = 0;
         if(apps[i].circuit_breaker_threshold > 0 && apps[i].circuit_breaker_window == 0)

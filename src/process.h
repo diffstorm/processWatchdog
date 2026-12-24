@@ -95,6 +95,14 @@ void process_record_failure(int app_index);
 bool process_circuit_allows_restart(int app_index);
 
 /**
+    @brief Checks whether the application is currently in a cooldown that requires manual ack.
+
+    @param app_index Index of the application.
+    @return true if in cooldown and cooldown_count reached cooldown_manual_ack_threshold.
+*/
+bool process_cooldown_ack_required(int app_index);
+
+/**
     @brief Computes the exponential-backoff delay in seconds (clamped to 1 hour).
 
     Exposed for unit testing; used by the restart policy.
