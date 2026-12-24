@@ -102,6 +102,39 @@ long get_uptime();
 long get_monotonic_time(void);
 
 /**
+    @struct proc_stat_t
+    @brief Parsed CPU tick counters and start time from /proc/<pid>/stat.
+*/
+typedef struct
+{
+    unsigned long long utime;   /**< Field 14: user-mode CPU ticks. */
+    unsigned long long stime;   /**< Field 15: kernel-mode CPU ticks. */
+    unsigned long long cutime;  /**< Field 16: waited-for children user ticks. */
+    unsigned long long cstime;  /**< Field 17: waited-for children kernel ticks. */
+    unsigned long start_time;   /**< Field 22: start time in ticks since boot. */
+} proc_stat_t;
+
+/**
+    @brief Parses CPU tick fields (14-17) and start_time (22) from a /proc/<pid>/stat line.
+
+    Handles process comm fields containing spaces and nested parentheses via strrchr(')').
+
+    @param line NUL-terminated contents of /proc/<pid>/stat.
+    @param out Output struct filled on success.
+    @return true if parsed successfully, false otherwise.
+*/
+bool parse_proc_stat_line(const char *line, proc_stat_t *out);
+
+/**
+    @brief Reads and parses /proc/<pid>/stat for the given process ID.
+
+    @param pid Process ID to query.
+    @param out Output struct filled on success.
+    @return true on success, false on error.
+*/
+bool read_proc_stat(pid_t pid, proc_stat_t *out);
+
+/**
     @brief Gets the process start time from /proc/<pid>/stat in clock ticks since boot.
 
     @param pid Process ID to query.

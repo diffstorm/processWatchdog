@@ -67,6 +67,132 @@ long get_monotonic_time(void)
     return ts.tv_sec;
 }
 
+bool parse_proc_stat_line(const char *line, proc_stat_t *out)
+{
+    if(!line || !out)
+    {
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+    // Field 2 (comm) is enclosed in parentheses and may contain spaces or ')'.
+    // Find the last ')' so fields 3..22 follow cleanly.
+    const char *ptr = strrchr(line, ')');
+
+    if(ptr == NULL)
+    {
+        return false;
+    }
+
+    ptr++; // advance past ')'
+
+    for(int field = 3; field <= 22; field++)
+    {
+        while(*ptr == ' ')
+        {
+            ptr++;
+        }
+
+        if(*ptr == '\0' || *ptr == '\n')
+        {
+            return false;
+        }
+
+        if(field >= 14 && field <= 17)
+        {
+            if(*ptr == '-')
+            {
+                return false;
+            }
+
+            errno = 0;
+            char *end = NULL;
+            unsigned long long val = strtoull(ptr, &end, 10);
+
+            if(errno != 0 || end == ptr || (*end != ' ' && *end != '\0' && *end != '\n'))
+            {
+                return false;
+            }
+
+            if(field == 14)
+            {
+                out->utime = val;
+            }
+            else if(field == 15)
+            {
+                out->stime = val;
+            }
+            else if(field == 16)
+            {
+                out->cutime = val;
+            }
+            else
+            {
+                out->cstime = val;
+            }
+
+            ptr = end;
+        }
+        else if(field == 22)
+        {
+            if(*ptr == '-')
+            {
+                return false;
+            }
+
+            errno = 0;
+            char *end = NULL;
+            unsigned long val = strtoul(ptr, &end, 10);
+
+            if(errno != 0 || end == ptr || (*end != ' ' && *end != '\0' && *end != '\n'))
+            {
+                return false;
+            }
+
+            out->start_time = val;
+            return true;
+        }
+        else
+        {
+            while(*ptr != ' ' && *ptr != '\0' && *ptr != '\n')
+            {
+                ptr++;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool read_proc_stat(pid_t pid, proc_stat_t *out)
+{
+    if(pid <= 0 || !out)
+    {
+        return false;
+    }
+
+    char path[64];
+    char buffer[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *fp = fopen(path, "r");
+
+    if(fp == NULL)
+    {
+        return false;
+    }
+
+    size_t bytes_read = fread(buffer, 1, sizeof(buffer) - 1, fp);
+    fclose(fp);
+
+    if(bytes_read == 0)
+    {
+        return false;
+    }
+
+    buffer[bytes_read] = '\0';
+    return parse_proc_stat_line(buffer, out);
+}
+
 /**
     @brief Gets the process start time from /proc/<pid>/stat in clock ticks since boot.
 
@@ -78,78 +204,8 @@ long get_monotonic_time(void)
 */
 unsigned long get_process_start_time(pid_t pid)
 {
-    char path[256];
-    char buffer[1024];
-    FILE *fp;
-    size_t bytes_read;
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    fp = fopen(path, "r");
-
-    if(fp == NULL)
-    {
-        return 0;
-    }
-
-    bytes_read = fread(buffer, 1, sizeof(buffer) - 1, fp);
-
-    if(bytes_read == 0)
-    {
-        fclose(fp);
-        return 0;
-    }
-
-    fclose(fp);
-    buffer[bytes_read] = '\0';
-    // Find the last ')' in the command name (field 2 is command in parentheses)
-    // Then find field 22 (start time)
-    char *ptr = strrchr(buffer, ')');
-
-    if(ptr == NULL)
-    {
-        return 0;
-    }
-
-    // Field 3 begins after the command. Advance through fields 3-21 so ptr
-    // points at field 22, the start time.
-    ptr++;
-
-    while(*ptr == ' ')
-    {
-        ptr++;
-    }
-
-    int field = 3;
-
-    while(field < 22 && *ptr != '\0')
-    {
-        while(*ptr == ' ')
-        {
-            ptr++;
-        }
-
-        while(*ptr != ' ' && *ptr != '\0')
-        {
-            ptr++;
-        }
-
-        field++;
-    }
-
-    if(field != 22 || *ptr == '\0')
-    {
-        return 0;
-    }
-
-    errno = 0;
-    char *end = NULL;
-    unsigned long start_time = strtoul(ptr, &end, 10);
-
-    if(errno != 0 || end == ptr)
-    {
-        return 0;
-    }
-
-    return start_time;
+    proc_stat_t st;
+    return read_proc_stat(pid, &st) ? st.start_time : 0;
 }
 
 void delay_ms(int ms)
@@ -482,7 +538,10 @@ char *format_timestamp(time_t t, char *buf, size_t len, const char *fallback)
     // localtime_r + NULL guard (a bad time_t must not reach strftime)
     if(t > 0 && localtime_r(&t, &tm_buf) != NULL)
     {
-        strftime(buf, len, "%Y-%m-%d %H:%M:%S", &tm_buf);
+        if(strftime(buf, len, "%Y-%m-%d %H:%M:%S", &tm_buf) == 0)
+        {
+            buf[0] = '\0';
+        }
     }
     else if(fallback != NULL)
     {

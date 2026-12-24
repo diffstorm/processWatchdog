@@ -84,66 +84,15 @@ static CpuState_t cpustates[MAX_APPS] = {0}; // CPU utilization for the apps
 */
 static float get_process_cpu_usage(int index, int pid)
 {
-    char stat_path[48];
-    char buf[512];
-    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", pid);
-    FILE *fp = fopen(stat_path, "r");
+    proc_stat_t pstat;
 
-    if(!fp)
+    if(!read_proc_stat((pid_t)pid, &pstat))
     {
-        LOGE("Failed to open %s", stat_path);
+        LOGE("Failed to read /proc/%d/stat", pid);
         return -1.0f;
     }
 
-    if(!fgets(buf, sizeof(buf), fp))
-    {
-        fclose(fp);
-        LOGE("Failed to read line from %s", stat_path);
-        return -1.0f;
-    }
-
-    fclose(fp);
-    // find end of comm field (inside parentheses)
-    char *paren = strrchr(buf, ')');
-
-    if(!paren)
-    {
-        LOGE("Failed to find closing parenthesis in stat line");
-        return -1.0f;
-    }
-
-    // tokenize remaining fields after ") "
-    char *saveptr;
-    char *token = strtok_r(paren + 2, " ", &saveptr);
-    int field = 3; // already counted pid(1), comm(2), state(3)
-    unsigned long long utime = 0, stime = 0, cutime = 0, cstime = 0;
-
-    while(token)
-    {
-        field++;
-
-        if(field == 14)
-        {
-            utime  = strtoull(token, NULL, 10);
-        }
-        else if(field == 15)
-        {
-            stime  = strtoull(token, NULL, 10);
-        }
-        else if(field == 16)
-        {
-            cutime = strtoull(token, NULL, 10);
-        }
-        else if(field == 17)
-        {
-            cstime = strtoull(token, NULL, 10);
-            break;
-        }
-
-        token = strtok_r(NULL, " ", &saveptr);
-    }
-
-    unsigned long long process_time = utime + stime + cutime + cstime;
+    unsigned long long process_time = pstat.utime + pstat.stime + pstat.cutime + pstat.cstime;
     long ticks_per_sec = sysconf(_SC_CLK_TCK);
 
     if(ticks_per_sec <= 0)
@@ -151,15 +100,16 @@ static float get_process_cpu_usage(int index, int pid)
         // Guard the divisor below: sysconf can return -1, and 0 would be a SIGFPE.
         return -1.0f;
     }
-    //long nprocs        = sysconf(_SC_NPROCESSORS_ONLN);
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    CpuState_t *st = &cpustates[index];
 
-    /*  if(nprocs <= 0)
-        {
-        nprocs = 1;
-        }*/
+    struct timespec now;
+
+    if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+    {
+        LOGE("clock_gettime(CLOCK_MONOTONIC) failed: %s", strerror(errno));
+        return -1.0f;
+    }
+
+    CpuState_t *st = &cpustates[index];
 
     if(st->initialized)
     {

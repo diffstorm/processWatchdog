@@ -483,7 +483,7 @@ int main(int argc, char *argv[])
     }
 
     LOGN("%s started v:%s", APPNAME, VERSION);
-    time_t start_time = time(NULL);
+    long start_time = get_monotonic_time();
 
     // Read config
     if(read_ini_file())
@@ -513,7 +513,7 @@ int main(int argc, char *argv[])
     // Loop here until exit signal arrived
     while(main_alive)
     {
-        long uptime = time(NULL) - start_time;
+        long uptime = get_monotonic_time() - start_time;
         // Poll UDP messages
         length = sizeof(data) - 1;
 

@@ -201,6 +201,45 @@ TEST(UtilsTest, TimestampFormat)
     EXPECT_STREQ(format_timestamp((time_t)-1, buf, sizeof(buf), "Never"), "Never");
     ASSERT_EQ(strlen(format_timestamp((time_t)1700000000, buf, sizeof(buf), "Never")), 19u);
     EXPECT_EQ(format_timestamp(0, buf, 0, "Never"), buf);
+
+    // Undersized buffer: strftime returns 0; format_timestamp must NUL-terminate buf.
+    char tiny[5] = { 'X', 'X', 'X', 'X', 'X' };
+    EXPECT_STREQ(format_timestamp((time_t)1700000000, tiny, sizeof(tiny), "Never"), "");
+}
+
+TEST(UtilsTest, ParseProcStatLine)
+{
+    proc_stat_t st;
+
+    // Normal line: fields 14-17 = 11,22,33,44 and field 22 = 987654.
+    const char *normal =
+        "1234 (python3) S 1 1234 1234 0 -1 4194304 100 0 0 0 11 22 33 44 20 0 1 0 987654 1000 50\n";
+    ASSERT_TRUE(parse_proc_stat_line(normal, &st));
+    EXPECT_EQ(st.utime, 11ULL);
+    EXPECT_EQ(st.stime, 22ULL);
+    EXPECT_EQ(st.cutime, 33ULL);
+    EXPECT_EQ(st.cstime, 44ULL);
+    EXPECT_EQ(st.start_time, 987654UL);
+
+    // comm containing spaces AND nested parentheses must be parsed via last ')'.
+    const char *tricky_comm =
+        "42 (my app (v2) ) R 1 2 3 4 5 6 7 8 9 10 100 200 300 400 20 0 1 0 555555";
+    ASSERT_TRUE(parse_proc_stat_line(tricky_comm, &st));
+    EXPECT_EQ(st.utime, 100ULL);
+    EXPECT_EQ(st.stime, 200ULL);
+    EXPECT_EQ(st.cutime, 300ULL);
+    EXPECT_EQ(st.cstime, 400ULL);
+    EXPECT_EQ(st.start_time, 555555UL);
+
+    // Malformed / truncated / missing ')' / negative counter inputs must fail cleanly.
+    EXPECT_FALSE(parse_proc_stat_line(nullptr, &st));
+    EXPECT_FALSE(parse_proc_stat_line(normal, nullptr));
+    EXPECT_FALSE(parse_proc_stat_line("1234 no_parens S 1 2 3", &st));
+    EXPECT_FALSE(parse_proc_stat_line("1234 (short) S 1 2 3 4 5", &st));
+    EXPECT_FALSE(parse_proc_stat_line(
+        "1234 (bad) S 1 2 3 4 5 6 7 8 9 10 -1 22 33 44 20 0 1 0 987654", &st));
+    EXPECT_FALSE(parse_proc_stat_line(
+        "1234 (bad) S 1 2 3 4 5 6 7 8 9 10 11 22 33 44 20 0 1 0 abc", &st));
 }
 
 TEST(UtilsTest, MonotonicAndProcessStartTime)
