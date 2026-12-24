@@ -85,6 +85,19 @@ TEST(UtilsTest, ParseInt)
     EXPECT_FALSE(parse_int("abc", 0, 100, &r));  // not a number
 }
 
+TEST(UtilsTest, ParseIntInclusiveBoundsAndOverflow)
+{
+    int r = -1;
+    EXPECT_TRUE(parse_int("0", 0, 100, &r));
+    EXPECT_EQ(r, 0);
+    EXPECT_TRUE(parse_int("100", 0, 100, &r));
+    EXPECT_EQ(r, 100);
+
+    EXPECT_FALSE(parse_int("101", 0, 100, &r));
+    EXPECT_FALSE(parse_int("999999999999999999999999", 0, 100, &r));
+    EXPECT_FALSE(parse_int("42tail", 0, 100, &r));
+}
+
 // --- Restart backoff (math + overflow safety) ---
 
 TEST(ProcessTest, BackoffDelay)
