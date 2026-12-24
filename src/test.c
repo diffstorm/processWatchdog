@@ -17,7 +17,9 @@
 
 #include "apps.h"
 #include "config.h"
+#include "filecmd.h"
 #include "log.h"
+#include "stats.h"
 #include "utils.h"
 #include "cmd.h"
 #include "process.h"
@@ -26,10 +28,13 @@
 #include "hook.h"
 #include "ini.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define INI_TEST_LONG_LINE (INI_MAX_LINE + 100)
@@ -152,6 +157,42 @@ static int test_config_parse(void)
     pass &= config_is_rejected("duplicate section",
                                "[app:Dup]\ncmd = /bin/true\n\n[app:Other]\ncmd = /bin/true\n\n"
                                "[app:Dup]\ncmd = /bin/false\n");
+
+    // Key order independence: progress_timeout placed BEFORE heartbeat_interval must still parse
+    // and preserve its configured value.
+    {
+        const char *order_path = "test_pw_order.ini";
+        FILE *of = fopen(order_path, "w");
+        if(!of)
+        {
+            printf("config_parse: could not create temp order ini\n");
+            pass = 0;
+        }
+        else
+        {
+            fprintf(of,
+                    "[processWatchdog]\n"
+                    "udp_port = 12345\n"
+                    "\n"
+                    "[app:OrderApp]\n"
+                    "progress_timeout = 10\n"
+                    "heartbeat_interval = 30\n"
+                    "cmd = /bin/true\n");
+            fclose(of);
+
+            Application_t oapps[MAX_APPS];
+            AppState_t ostate = {0};
+            int orc = config_parse_file(order_path, oapps, MAX_APPS, &ostate);
+            remove(order_path);
+
+            if(orc != 0 || ostate.app_count != 1 || oapps[0].progress_timeout != 10 || oapps[0].heartbeat_interval != 30)
+            {
+                printf("config_parse: key-order parse failed (rc=%d, pt=%d, hb=%d)\n",
+                       orc, oapps[0].progress_timeout, oapps[0].heartbeat_interval);
+                pass = 0;
+            }
+        }
+    }
 
     return pass ? 0 : 1;
 }
@@ -499,6 +540,267 @@ static int test_anti_flap(void)
     return pass ? 0 : 1;
 }
 
+/*
+    File commands: create, check, remove lifecycle for start/stop/restart/resume and
+    one-shot filecmd_exists().
+*/
+static int test_filecmd(void)
+{
+    Application_t *apps = apps_get_array();
+    AppState_t *state = apps_get_state();
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t));
+    state->app_count = 1;
+    snprintf(apps[0].name, sizeof(apps[0].name), "FcApp");
+
+    int pass = 1;
+    filecmd_remove_start(0);
+    filecmd_remove_stop(0);
+    filecmd_remove_restart(0);
+    filecmd_remove_resume(0);
+
+    filecmd_create_start(0);
+    filecmd_create_stop(0);
+    filecmd_create_restart(0);
+    filecmd_create_resume(0);
+
+    if(!filecmd_start(0) || !filecmd_stop(0) || !filecmd_restart(0) || !filecmd_resume(0))
+    {
+        printf("filecmd: created command files were not detected\n");
+        pass = 0;
+    }
+
+    filecmd_remove_start(0);
+    filecmd_remove_stop(0);
+    filecmd_remove_restart(0);
+    filecmd_remove_resume(0);
+
+    if(filecmd_start(0) || filecmd_stop(0) || filecmd_restart(0) || filecmd_resume(0))
+    {
+        printf("filecmd: removed command files still detected\n");
+        pass = 0;
+    }
+
+    const char *oneshot = "test_pw_oneshot_cmd";
+    f_create(oneshot);
+    if(!filecmd_exists(oneshot))
+    {
+        printf("filecmd: filecmd_exists did not detect created file\n");
+        pass = 0;
+    }
+    if(filecmd_exists(oneshot))
+    {
+        printf("filecmd: filecmd_exists did not delete file on first check\n");
+        pass = 0;
+    }
+
+    return pass ? 0 : 1;
+}
+
+/*
+    Stats module: exercises /proc/<pid>/stat CPU reading, /proc/<pid>/status RSS reading,
+    binary raw file round-trip (including the last slot MAX_APPS-1 to guard against OOB),
+    and human-readable log generation.
+*/
+static int test_stats(void)
+{
+    const char *app_name = "StatsApp";
+    const char *raw_file = "stats_StatsApp.raw";
+    const char *log_file = "stats_StatsApp.log";
+    const int idx = MAX_APPS - 1;
+    int pass = 1;
+
+    remove(raw_file);
+    remove(log_file);
+
+    // First read initializes magic and creates raw file.
+    stats_read_from_file(idx, app_name);
+    stats_started_at(idx);
+    stats_update_first_heartbeat_time(idx, 3);
+    stats_update_heartbeat_time(idx, 5);
+    stats_update_memory_usage(idx, getpid());
+
+    if(stats_get_memory_kb(idx) == 0)
+    {
+        printf("stats: expected non-zero VmRSS for self PID\n");
+        pass = 0;
+    }
+
+    // Two CPU samples: first establishes baseline, second computes elapsed delta.
+    stats_update_cpu_usage(idx, getpid());
+    usleep(10000);
+    stats_update_cpu_usage(idx, getpid());
+
+    size_t mem_before = stats_get_memory_kb(idx);
+    stats_write_to_file(idx, app_name);
+    stats_print_to_file(idx, app_name);
+
+    if(!f_exist(raw_file) || !f_exist(log_file))
+    {
+        printf("stats: expected stats raw and log files to exist\n");
+        pass = 0;
+    }
+
+    // Round-trip read back from disk (also validates no OOB write at MAX_APPS - 1).
+    stats_read_from_file(idx, app_name);
+    if(stats_get_memory_kb(idx) != mem_before)
+    {
+        printf("stats: memory_kb did not round-trip (%zu vs %zu)\n",
+               stats_get_memory_kb(idx), mem_before);
+        pass = 0;
+    }
+
+    remove(raw_file);
+    remove(log_file);
+    return pass ? 0 : 1;
+}
+
+/*
+    Process lifecycle: real fork/exec/verify/kill/reap for both graceful SIGTERM and
+    SIGTERM-ignoring (SIGKILL fallback) children. Guards Faz 4 refactoring.
+*/
+static int test_process_lifecycle(void)
+{
+    Application_t *apps = apps_get_array();
+    AppState_t *state = apps_get_state();
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t));
+    state->app_count = 1;
+    signal(SIGCHLD, SIG_DFL);
+
+    int pass = 1;
+
+    // Case 1: Graceful SIGTERM termination and zombie reaping.
+    snprintf(apps[0].name, sizeof(apps[0].name), "SleepApp");
+    snprintf(apps[0].cmd, sizeof(apps[0].cmd), "/bin/sleep 30");
+    apps[0].stop_timeout = 3;
+
+    process_start(0);
+    if(!process_is_started(0) || apps[0].pid <= 0 || apps[0].start_time == 0 || !process_is_running(0))
+    {
+        printf("process_lifecycle: graceful child failed to start (started=%d pid=%d start_time=%lu)\n",
+               apps[0].started, apps[0].pid, apps[0].start_time);
+        pass = 0;
+    }
+    else
+    {
+        pid_t old_pid = (pid_t)apps[0].pid;
+        process_kill(0);
+
+        if(process_is_started(0) || apps[0].pid != 0 || apps[0].start_time != 0 || process_is_running(0))
+        {
+            printf("process_lifecycle: graceful child state not cleared after kill\n");
+            pass = 0;
+        }
+
+        int wstatus = 0;
+        pid_t wrc = waitpid(old_pid, &wstatus, WNOHANG);
+        if(!(wrc < 0 && errno == ECHILD))
+        {
+            printf("process_lifecycle: graceful child (PID %d) was not reaped (waitpid=%d errno=%d)\n",
+                   old_pid, (int)wrc, errno);
+            pass = 0;
+        }
+    }
+
+    // Case 2: Stubborn child ignoring SIGTERM must be killed by SIGKILL fallback and reaped.
+    const char *script_path = "./test_pw_ignore_term.sh";
+    FILE *sf = fopen(script_path, "w");
+    if(!sf)
+    {
+        printf("process_lifecycle: could not create temp script\n");
+        pass = 0;
+    }
+    else
+    {
+        // SIG_IGN for SIGTERM is preserved across exec (POSIX), so sleep inherits it with no extra child.
+        fprintf(sf, "#!/bin/sh\ntrap '' TERM\nexec sleep 10\n");
+        fclose(sf);
+        chmod(script_path, 0700);
+
+        memset(&apps[0], 0, sizeof(apps[0]));
+        snprintf(apps[0].name, sizeof(apps[0].name), "StubbornApp");
+        snprintf(apps[0].cmd, sizeof(apps[0].cmd), "%s", script_path);
+        apps[0].stop_timeout = 1;
+
+        process_start(0);
+        // Give /bin/sh a brief moment to execute `trap '' TERM` before SIGTERM arrives.
+        usleep(150000);
+
+        if(!process_is_started(0) || apps[0].pid <= 0 || !process_is_running(0))
+        {
+            printf("process_lifecycle: stubborn child failed to start\n");
+            pass = 0;
+        }
+        else
+        {
+            pid_t old_pid = (pid_t)apps[0].pid;
+            process_kill(0);
+
+            if(process_is_started(0) || apps[0].pid != 0 || process_is_running(0))
+            {
+                printf("process_lifecycle: stubborn child not terminated by SIGKILL fallback\n");
+                pass = 0;
+            }
+
+            int wstatus = 0;
+            pid_t wrc = waitpid(old_pid, &wstatus, WNOHANG);
+            if(!(wrc < 0 && errno == ECHILD))
+            {
+                printf("process_lifecycle: stubborn child (PID %d) was not reaped\n", old_pid);
+                pass = 0;
+            }
+        }
+
+        remove(script_path);
+    }
+
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t));
+    return pass ? 0 : 1;
+}
+
+/*
+    Hook timeout: verifies a hung hook script is killed after hook_timeout seconds,
+    counted as failed, and leaves no active hook threads behind.
+*/
+static int test_hook_timeout(void)
+{
+    Application_t *apps = apps_get_array();
+    AppState_t *state = apps_get_state();
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t));
+    state->app_count = 1;
+    state->hook_timeout = 1;
+    snprintf(apps[0].name, sizeof(apps[0].name), "HookTimeoutApp");
+    snprintf(apps[0].hooks[HOOK_EVENT_APP_CRASH], MAX_HOOK_CMD_LENGTH, "sleep 10");
+    signal(SIGCHLD, SIG_DFL);
+
+    int failed_before = hook_failed_count();
+    hook_trigger(0, HOOK_EVENT_APP_CRASH);
+
+    bool idle = hook_wait_idle(4000);
+    usleep(50000); // allow detached thread to finish unwinding
+
+    int pass = 1;
+    if(!idle || hook_active_count() != 0)
+    {
+        printf("hook_timeout: hung hook did not finish within timeout (idle=%d active=%d)\n",
+               idle, hook_active_count());
+        pass = 0;
+    }
+    if(hook_failed_count() != failed_before + 1)
+    {
+        printf("hook_timeout: expected failed count +1, got +%d\n",
+               hook_failed_count() - failed_before);
+        pass = 0;
+    }
+
+    memset(apps, 0, sizeof(Application_t) * MAX_APPS);
+    memset(state, 0, sizeof(AppState_t));
+    return pass ? 0 : 1;
+}
+
 // --- Supervisor fixtures: exit with a specific code (manual use; not part of `-t all`) ---
 
 static void test_exit_normal(void)  { printf("Exit normal\n");  exit(EXIT_NORMALLY); }
@@ -516,6 +818,10 @@ static const struct { const char *name; test_fn_t fn; } integration_tests[] =
     { "heartbeat_timeout", test_heartbeat_timeout },
     { "hooks",             test_hooks },
     { "anti_flap",         test_anti_flap },
+    { "filecmd",           test_filecmd },
+    { "stats",             test_stats },
+    { "process_lifecycle", test_process_lifecycle },
+    { "hook_timeout",      test_hook_timeout },
 };
 
 // Runs one integration test by name; prints PASS/FAIL. Returns 0 pass / 1 fail / -1 not found.

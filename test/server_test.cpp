@@ -146,3 +146,81 @@ TEST(HookTest, EventKeyAndNameMapping)
     EXPECT_EQ(hook_event_from_key("nonexistent"), HOOK_EVENT_COUNT);
     EXPECT_EQ(hook_event_from_key(nullptr), HOOK_EVENT_COUNT);
 }
+
+// --- Additional unit tests (Faz 0 safety net before refactoring) ---
+
+TEST(CmdTest, ControlCommandNameTruncation)
+{
+    // A name longer than MAX_APP_NAME_LENGTH must be truncated and NUL-terminated.
+    char long_cmd[MAX_APP_NAME_LENGTH + 16];
+    long_cmd[0] = 'a';
+    memset(&long_cmd[1], 'X', sizeof(long_cmd) - 2);
+    long_cmd[sizeof(long_cmd) - 1] = '\0';
+
+    net_command_t c = cmd_parse_network(long_cmd, (int)strlen(long_cmd));
+    EXPECT_EQ(c.type, NET_CMD_START);
+    EXPECT_EQ(strlen(c.app_name), (size_t)(MAX_APP_NAME_LENGTH - 1));
+}
+
+TEST(UtilsTest, ToLower)
+{
+    char mixed[] = "StartBot_123-XYZ";
+    toLower(mixed);
+    EXPECT_STREQ(mixed, "startbot_123-xyz");
+
+    char empty[] = "";
+    toLower(empty);
+    EXPECT_STREQ(empty, "");
+}
+
+TEST(UtilsTest, TimestampFormat)
+{
+    char buf[22];
+    memset(buf, 'A', sizeof(buf));
+    char *ret = timestamp(buf, (int)sizeof(buf));
+    EXPECT_EQ(ret, buf);
+    ASSERT_EQ(strlen(buf), 19u); // "YYYY-MM-DD HH:MM:SS"
+    EXPECT_EQ(buf[4], '-');
+    EXPECT_EQ(buf[7], '-');
+    EXPECT_EQ(buf[10], ' ');
+    EXPECT_EQ(buf[13], ':');
+    EXPECT_EQ(buf[16], ':');
+}
+
+TEST(UtilsTest, MonotonicAndProcessStartTime)
+{
+    long t1 = get_monotonic_time();
+    long t2 = get_monotonic_time();
+    EXPECT_GT(t1, 0);
+    EXPECT_GE(t2, t1);
+
+    unsigned long st1 = get_process_start_time(getpid());
+    unsigned long st2 = get_process_start_time(getpid());
+    EXPECT_GT(st1, 0UL);
+    EXPECT_EQ(st1, st2);
+    EXPECT_EQ(get_process_start_time(-1), 0UL);
+}
+
+TEST(UtilsTest, FileReadWriteExactSizeNoOverflow)
+{
+    const char *path = "test_gtest_fread_exact.bin";
+    char src[8] = { 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H' };
+    struct
+    {
+        char data[8];
+        unsigned char guard[4];
+    } dst;
+
+    memset(dst.data, 0, sizeof(dst.data));
+    memset(dst.guard, 0x5A, sizeof(dst.guard));
+
+    EXPECT_EQ(f_write(path, src, sizeof(src)), (int)sizeof(src));
+    EXPECT_EQ(f_read(path, dst.data, sizeof(dst.data)), (int)sizeof(dst.data));
+    remove(path);
+
+    EXPECT_EQ(memcmp(dst.data, src, sizeof(src)), 0);
+    for(size_t i = 0; i < sizeof(dst.guard); i++)
+    {
+        EXPECT_EQ(dst.guard[i], 0x5Au);
+    }
+}

@@ -249,10 +249,6 @@ int f_read(const char *filename, char *buf, size_t size)
             fprintf(stderr, "Error reading file %s: %s\n",
                     filename, strerror(errno));
         }
-        else
-        {
-            buf[len++] = '\0'; /* Just to be safe. */
-        }
 
         fclose(fp);
     }

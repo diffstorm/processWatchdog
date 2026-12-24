@@ -24,6 +24,32 @@ jobs:
           make
           ctest --output-on-failure
 
+  # ASan + UBSan gate: runs both the GTest unit suite and the -t all integration suite
+  # under AddressSanitizer + UndefinedBehaviorSanitizer to catch memory errors and UB.
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTest + CMake
+        run: sudo apt-get update && sudo apt-get install -y cmake libgtest-dev
+      - name: Build with ASan + UBSan
+        run: |
+          mkdir build-san && cd build-san
+          cmake .. \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          make
+      - name: Run GTest under ASan + UBSan
+        run: |
+          cd build-san
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ctest --output-on-failure
+      - name: Run integration tests (-t all) under ASan + UBSan
+        run: |
+          cd build-san
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./processWatchdog -t all
+
   build:
     runs-on: ubuntu-latest
     strategy:
@@ -107,9 +133,9 @@ jobs:
           path: processWatchdog-linux-${{ matrix.arch }}
           if-no-files-found: error
 
-  # --- Release automation: runs once after all architectures build, only on push to main ---
+  # --- Release automation: runs once after all checks pass, only on push to main ---
   release:
-    needs: build
+    needs: [build, gtest, sanitizers]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
