@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.8] - 2026-12-24
+
+### Changed
+- Raised maximum app `cmd` length from 255 to 1023 characters (`MAX_APP_CMD_LENGTH`: `256` →
+  `1024`) to support longer startup commands, matching hook commands and fitting within
+  `INI_MAX_LINE` (`1200`).
+- Added a shared `MAX_CMD_LENGTH` (`1024`) in `src/hook.h` and aliased both
+  `MAX_HOOK_CMD_LENGTH` and `MAX_APP_CMD_LENGTH` to it.
+- Documented the 1023-character limit for `cmd` in `README.md`.
+
 ## [1.4.7] - 2026-12-14
 
 ### Fixed

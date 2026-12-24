@@ -242,7 +242,7 @@ cmd = /usr/bin/python test_child.py 6 crash 10
 - `heartbeat_delay` : Time in seconds to wait before expecting a heartbeat from the application.
 - `heartbeat_interval` : Maximum time period in seconds between heartbeats (`0`:disables heartbeat checks).
 - `progress_timeout` : Optional. Maximum seconds between progress signals (`0`:disables stagnation checking). See [Progress Signal](#progress-signal-stagnation-detection) section.
-- `cmd` : Command to start the application.
+- `cmd` : Command to start the application (up to 1023 characters).
 - `max_retries` : Optional. Maximum number of retry attempts for restart policy. Set to `0` to disable backoff (current behavior - immediate restart). Default: `0`.
 - `base_delay` : Optional. Base delay in seconds for exponential backoff calculation. Only used when `max_retries > 0`. Default: `1`.
 - `stop_timeout` : Optional. Seconds to wait for graceful shutdown before sending SIGKILL. Default: `10`.

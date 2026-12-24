@@ -24,9 +24,10 @@
 extern "C" {
 #endif
 
+#define MAX_CMD_LENGTH       1024 /**< Maximum length of a command line (app or hook). */
 #define HOOK_DEFAULT_TIMEOUT 10 /**< Default hook execution timeout in seconds. */
 #define HOOK_MAX_ACTIVE      32 /**< Maximum concurrent throwaway hook threads. */
-#define MAX_HOOK_CMD_LENGTH  1024 /**< Maximum length of a hook command (fits curl/webhook one-liners). */
+#define MAX_HOOK_CMD_LENGTH  MAX_CMD_LENGTH /**< Maximum length of a hook command (fits curl/webhook one-liners). */
 #define HOOK_OUTPUT_MAX      512 /**< Bytes of hook stdout/stderr kept for the watchdog log. */
 
 /**
