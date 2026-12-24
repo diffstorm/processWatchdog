@@ -276,7 +276,20 @@ int parse_number(const char *ptr, int length, int *cnt);
 bool parse_int(const char *ptr, int min_val, int max_val, int *result);
 
 /**
-    @brief Fills the given buffer with a timestamp.
+    @brief Formats a Unix timestamp as "YYYY-MM-DD HH:MM:SS" into buf.
+
+    If t <= 0 or localtime_r() fails, writes fallback (or an empty string if fallback is NULL).
+
+    @param t Timestamp to format.
+    @param buf Destination buffer.
+    @param len Size of buf.
+    @param fallback Optional fallback string when t <= 0 or conversion fails.
+    @return Pointer to buf.
+*/
+char *format_timestamp(time_t t, char *buf, size_t len, const char *fallback);
+
+/**
+    @brief Fills the given buffer with the current local timestamp.
 
     @param ts Buffer to store the timestamp.
     @param len Length of the buffer.

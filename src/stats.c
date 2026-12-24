@@ -436,24 +436,6 @@ size_t stats_get_memory_kb(int index)
 
 #define DATE_BUFFER_SIZE 22
 
-static char *printDate(const time_t *t, char *buf, size_t buf_size)
-{
-    struct tm tm_buf;
-
-    // localtime_r + NULL guard (a corrupt time_t -> NULL -> strftime deref crash)
-    if((*t) > 0 && localtime_r(t, &tm_buf) != NULL)
-    {
-        strftime(buf, buf_size, "%Y-%m-%d %H:%M:%S", &tm_buf);
-    }
-    else
-    {
-        strncpy(buf, "Never", buf_size - 1);
-        buf[buf_size - 1] = '\0';
-    }
-
-    return buf;
-}
-
 void stats_print_to_file(int index, const char *app_name)
 {
     char filename[MAX_FILENAME_LENGTH];
@@ -468,9 +450,9 @@ void stats_print_to_file(int index, const char *app_name)
 
     char date_buf[DATE_BUFFER_SIZE];
     fprintf(fp, "Statistics for App %d %s:\n", index, app_name);
-    fprintf(fp, "Started at: %s\n", printDate(&stats[index].started_at, date_buf, sizeof(date_buf)));
-    fprintf(fp, "Crashed at: %s\n", printDate(&stats[index].crashed_at, date_buf, sizeof(date_buf)));
-    fprintf(fp, "Heartbeat reset at: %s\n", printDate(&stats[index].heartbeat_reset_at, date_buf, sizeof(date_buf)));
+    fprintf(fp, "Started at: %s\n", format_timestamp(stats[index].started_at, date_buf, sizeof(date_buf), "Never"));
+    fprintf(fp, "Crashed at: %s\n", format_timestamp(stats[index].crashed_at, date_buf, sizeof(date_buf), "Never"));
+    fprintf(fp, "Heartbeat reset at: %s\n", format_timestamp(stats[index].heartbeat_reset_at, date_buf, sizeof(date_buf), "Never"));
     fprintf(fp, "Start count: %zu\n", stats[index].start_count);
     fprintf(fp, "Crash count: %zu\n", stats[index].crash_count);
     fprintf(fp, "Heartbeat reset count: %zu\n", stats[index].heartbeat_reset_count);

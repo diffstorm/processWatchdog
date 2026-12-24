@@ -30,7 +30,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
-#include <ctype.h>
 
 /**
     @brief Calculates the exponential backoff delay.
@@ -495,14 +494,8 @@ static void circuit_open(int app_index, long now)
         {
             // File commands are lower-case (see filecmd.c get_file_name).
             char lname[MAX_APP_NAME_LENGTH];
-            size_t k = 0;
-
-            for(; app->name[k] != '\0' && k < sizeof(lname) - 1; k++)
-            {
-                lname[k] = (char)tolower((unsigned char)app->name[k]);
-            }
-
-            lname[k] = '\0';
+            snprintf(lname, sizeof(lname), "%s", app->name);
+            toLower(lname);
             LOGN("Cooldown %d for %s requires manual ack: create 'resume%s' file or send 'k%s' over UDP",
                  app->cooldown_count, app->name, lname, app->name);
         }

@@ -318,22 +318,6 @@ static int config_ini_handler(void *user, const char *section, const char *name,
                 LOGE("Invalid progress_timeout for app %s: %s", apps[index].name, value);
                 return 0;
             }
-
-            // Warn about unreasonable progress timeouts
-            if(apps[index].progress_timeout > 0)
-            {
-                if(apps[index].progress_timeout > MAX_PROGRESS_TIMEOUT_SEC) // 7 days
-                {
-                    LOGW("Progress timeout %ds > 7 days for %s, consider using smaller value",
-                         apps[index].progress_timeout, apps[index].name);
-                }
-
-                if(apps[index].heartbeat_interval > 0 && apps[index].progress_timeout <= apps[index].heartbeat_interval)
-                {
-                    LOGW("Progress timeout %ds <= heartbeat interval %ds for %s, should be larger",
-                         apps[index].progress_timeout, apps[index].heartbeat_interval, apps[index].name);
-                }
-            }
         }
         else if(strcmp(name, "max_retries") == 0)
         {
@@ -484,6 +468,23 @@ int config_parse_file(const char *ini_path, Application_t *apps, int max_apps, A
 
         // Do NOT reset progress_timeout here (parsed per-app above, memset to 0 for omitted
         // keys): a prior unconditional reset silently disabled stagnation detection for all.
+        // Warn post-parse so key ordering in the INI file does not hide misconfigurations;
+        // do not mutate the user's configured value.
+        if(apps[i].progress_timeout > 0)
+        {
+            if(apps[i].progress_timeout > MAX_PROGRESS_TIMEOUT_SEC)
+            {
+                LOGW("Progress timeout %ds > 7 days for %s, consider using smaller value",
+                     apps[i].progress_timeout, apps[i].name);
+            }
+
+            if(apps[i].heartbeat_interval > 0 && apps[i].progress_timeout <= apps[i].heartbeat_interval)
+            {
+                LOGW("Progress timeout %ds <= heartbeat interval %ds for %s, should be larger",
+                     apps[i].progress_timeout, apps[i].heartbeat_interval, apps[i].name);
+            }
+        }
+
         apps[i].last_progress_time = (time_t)get_monotonic_time();
         // Initialize retry_count and last_failure_time
         apps[i].retry_count = 0;

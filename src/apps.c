@@ -78,7 +78,7 @@ int find_app_by_name(const char *name)
 
     for(int i = 0; i < app_state.app_count; i++)
     {
-        if(0 == strncmp(apps[i].name, name, MAX_APP_NAME_LENGTH - 1))
+        if(0 == strcmp(apps[i].name, name))
         {
             return i;
         }

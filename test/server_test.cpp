@@ -171,6 +171,15 @@ TEST(UtilsTest, ToLower)
     char empty[] = "";
     toLower(empty);
     EXPECT_STREQ(empty, "");
+
+    // High-bit bytes must not trigger UB in tolower() when char is signed.
+    char high[] = { 'A', (char)0x80, (char)0xFF, 'Z', '\0' };
+    toLower(high);
+    EXPECT_EQ(high[0], 'a');
+    EXPECT_EQ(high[3], 'z');
+
+    // NULL guard must be a harmless no-op.
+    toLower(nullptr);
 }
 
 TEST(UtilsTest, TimestampFormat)
@@ -185,6 +194,13 @@ TEST(UtilsTest, TimestampFormat)
     EXPECT_EQ(buf[10], ' ');
     EXPECT_EQ(buf[13], ':');
     EXPECT_EQ(buf[16], ':');
+
+    // format_timestamp fallback and boundary cases
+    EXPECT_STREQ(format_timestamp(0, buf, sizeof(buf), "Never"), "Never");
+    EXPECT_STREQ(format_timestamp(0, buf, sizeof(buf), nullptr), "");
+    EXPECT_STREQ(format_timestamp((time_t)-1, buf, sizeof(buf), "Never"), "Never");
+    ASSERT_EQ(strlen(format_timestamp((time_t)1700000000, buf, sizeof(buf), "Never")), 19u);
+    EXPECT_EQ(format_timestamp(0, buf, 0, "Never"), buf);
 }
 
 TEST(UtilsTest, MonotonicAndProcessStartTime)

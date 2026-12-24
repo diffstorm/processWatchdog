@@ -36,8 +36,8 @@
 #define MAX_APPS 10 /**< Maximum supported number of applications. */
 #endif
 #define MAX_APP_CMD_LENGTH MAX_CMD_LENGTH /**< Maximum length of the command to start an application. */
-#define MAX_PATH_LENGTH MAX_CMD_LENGTH /**< Maximum length of a configuration file path. */
-#define UDP_BUF_SIZE MAX_CMD_LENGTH /**< Maximum UDP receive buffer size. */
+#define MAX_PATH_LENGTH 1024 /**< Maximum length of a configuration file path. */
+#define UDP_BUF_SIZE 1024 /**< Maximum UDP receive buffer size. */
 #define MAX_APP_NAME_LENGTH 32 /**< Maximum length of an application name. */
 #define MAX_WAIT_PROCESS_START 5 /**< Maximum time to wait for a process to start running (seconds). */
 #define MAX_WAIT_PROCESS_TERMINATION 30 /**< Maximum time to wait for a process to terminate (seconds). */
@@ -85,7 +85,7 @@ typedef struct
     // Circuit-breaker
     int circuit_breaker_threshold; /**< 0 = disabled, N = restart after N failures in window */
     int circuit_breaker_window; /**< Window in seconds for failure counting (0 = default 300) */
-    int circuit_state; /**< 0 = CLOSED, 1 = OPEN, 2 = HALF_OPEN */
+    circuit_state_t circuit_state; /**< Current circuit-breaker state (CIRCUIT_CLOSED/OPEN/HALF_OPEN). */
     int failure_count; /**< Number of failures in current window */
     time_t window_start_time; /**< Start time of current failure window */
     // Cooldown

@@ -42,6 +42,80 @@
 
 #define SOCKET_TIMEOUT  500 // [ms] poll timeout to wait for a UDP message blocking
 
+static void action_start_app(int i)
+{
+    process_start(i);
+    filecmd_remove_start(i);
+
+    if(process_is_started(i))
+    {
+        LOGN("Process %s has started", get_app_name(i));
+        stats_started_at(i);
+        hook_trigger(i, HOOK_EVENT_APP_START);
+        filecmd_remove_restart(i);
+    }
+}
+
+static void action_stop_app(int i)
+{
+    process_kill(i);
+    filecmd_create_stop(i);
+    hook_trigger(i, HOOK_EVENT_APP_STOP);
+}
+
+static void action_restart_app(int i)
+{
+    process_restart(i);
+    filecmd_remove_restart(i);
+}
+
+static void action_resume_app(int i)
+{
+    process_resume(i);
+    filecmd_remove_resume(i);
+}
+
+static void send_status_response(int i, int socket, const char *sender_ip, int sender_port)
+{
+    char response[256];
+
+    if(build_status_json(i, response, sizeof(response)) < 0)
+    {
+        return;
+    }
+
+    udp_send(socket, response, strlen(response), sender_ip, sender_port);
+    LOGN("Status response for %s sent to %s:%d: %s",
+         get_app_name(i), sender_ip, sender_port, response);
+}
+
+static void handle_app_failure(int i, hook_event_t event, const char *reason)
+{
+    Application_t *app = &apps_get_array()[i];
+
+    // Report once per failure: while a restart is held back (backoff, open
+    // circuit, cooldown, max_retries) this runs again every tick.
+    if(!app->failure_reported)
+    {
+        app->failure_reported = true;
+        LOGE("Process %s %s, restarting", app->name, reason);
+
+        if(event == HOOK_EVENT_APP_CRASH)
+        {
+            stats_crashed_at(i);
+        }
+        else
+        {
+            stats_heartbeat_reset_at(i);
+        }
+
+        hook_trigger(i, event);
+        process_record_failure(i);
+    }
+
+    process_restart(i);
+}
+
 void parse_commands(char *data, int length, int socket)
 {
     // Use command module to parse the network command
@@ -99,13 +173,7 @@ void parse_commands(char *data, int length, int socket)
 
             if(i >= 0 && !process_is_started(i))
             {
-                process_start(i);
-                filecmd_remove_start(i);
-
-                if(process_is_started(i))
-                {
-                    hook_trigger(i, HOOK_EVENT_APP_START);
-                }
+                action_start_app(i);
             }
         }
         break;
@@ -116,9 +184,7 @@ void parse_commands(char *data, int length, int socket)
 
             if(i >= 0 && process_is_running(i))
             {
-                process_kill(i);
-                filecmd_create_stop(i);
-                hook_trigger(i, HOOK_EVENT_APP_STOP);
+                action_stop_app(i);
             }
         }
         break;
@@ -129,8 +195,7 @@ void parse_commands(char *data, int length, int socket)
 
             if(i >= 0)
             {
-                process_restart(i);
-                filecmd_remove_restart(i);
+                action_restart_app(i);
             }
         }
         break;
@@ -141,7 +206,7 @@ void parse_commands(char *data, int length, int socket)
 
             if(i >= 0)
             {
-                process_resume(i);
+                action_resume_app(i);
             }
         }
         break;
@@ -159,27 +224,22 @@ void parse_commands(char *data, int length, int socket)
 
             // Empty or "*" name => reply for every app; otherwise the single named app.
             bool all = (cmd.app_name[0] == '\0' || 0 == strcmp(cmd.app_name, "*"));
-            int target = all ? -1 : find_app_by_name(cmd.app_name);
 
-            if(!all && target < 0)
+            if(all)
             {
-                break;
-            }
-
-            int start = all ? 0 : target;
-            int end = all ? get_app_count() : target + 1;
-
-            for(int i = start; i < end; i++)
-            {
-                char response[256];
-                if(build_status_json(i, response, sizeof(response)) < 0)
+                for(int i = 0; i < get_app_count(); i++)
                 {
-                    continue;
+                    send_status_response(i, socket, sender_ip, sender_port);
                 }
+            }
+            else
+            {
+                int target = find_app_by_name(cmd.app_name);
 
-                udp_send(socket, response, strlen(response), sender_ip, sender_port);
-                LOGN("Status response for %s sent to %s:%d: %s",
-                     get_app_name(i), sender_ip, sender_port, response);
+                if(target >= 0)
+                {
+                    send_status_response(target, socket, sender_ip, sender_port);
+                }
             }
         }
         break;
@@ -497,121 +557,58 @@ int main(int argc, char *argv[])
 
                 if(process_is_running(i))
                 {
-                    Application_t *apps = apps_get_array();
-                    Application_t *app = &apps[i];
+                    Application_t *app = &apps_get_array()[i];
 
                     if(app->progress_timeout > 0)
                     {
-                        // Validate progress_timeout is reasonable
-                        // Must be > heartbeat_interval and not unreasonably long (> 7 days)
-                        if(app->progress_timeout <= app->heartbeat_interval)
-                        {
-                            LOGW("Progress timeout %ds <= heartbeat interval %ds for %s, increasing to %ds",
-                                 app->progress_timeout, app->heartbeat_interval, app->name,
-                                 app->heartbeat_interval + 10);
-                            app->progress_timeout = app->heartbeat_interval + 10;
-                        }
-                        else if(app->progress_timeout > MAX_PROGRESS_TIMEOUT_SEC) // 7 days
-                        {
-                            LOGW("Progress timeout %ds > 7 days for %s, capping at 7 days",
-                                 app->progress_timeout, app->name);
-                            app->progress_timeout = MAX_PROGRESS_TIMEOUT_SEC;
-                        }
-
                         long now = get_monotonic_time();
                         time_t elapsed = (time_t)(now - app->last_progress_time);
 
                         if(elapsed > app->progress_timeout)
                         {
-                            // Report once per failure: while a restart is held back (backoff,
-                            // open circuit, cooldown) this branch runs again every tick.
-                            if(!app->failure_reported)
-                            {
-                                app->failure_reported = true;
-                                LOGE("Process %s has not sent a progress signal for %d seconds (timeout: %ds), restarting",
-                                     app->name, elapsed, app->progress_timeout);
-                                stats_heartbeat_reset_at(i);
-                                hook_trigger(i, HOOK_EVENT_PROGRESS_TIMEOUT);
-                                process_record_failure(i);
-                            }
-
-                            process_restart(i);
+                            char reason[128];
+                            snprintf(reason, sizeof(reason),
+                                     "has not sent a progress signal for %ld seconds (timeout: %ds)",
+                                     (long)elapsed, app->progress_timeout);
+                            handle_app_failure(i, HOOK_EVENT_PROGRESS_TIMEOUT, reason);
                             // last_progress_time reset handled in process_restart
                             continue;
                         }
 
                         // Log progress signal reception for debugging
-                        LOGD("Process %s progress OK: %ds since last signal (timeout: %ds)",
-                             app->name, elapsed, app->progress_timeout);
+                        LOGD("Process %s progress OK: %ld s since last signal (timeout: %ds)",
+                             app->name, (long)elapsed, app->progress_timeout);
                     }
                 }
 
                 if(!process_is_running(i))
                 {
-                    Application_t *apps = apps_get_array();
-                    Application_t *app = &apps[i];
-
-                    // Report once per failure: while a restart is held back (backoff, open
-                    // circuit, cooldown, max_retries) this branch runs again every tick, which
-                    // used to fire on_crash and count a crash every 500 ms.
-                    if(!app->failure_reported)
-                    {
-                        app->failure_reported = true;
-                        LOGE("Process %s has crashed, restarting", get_app_name(i));
-                        stats_crashed_at(i);
-                        hook_trigger(i, HOOK_EVENT_APP_CRASH);
-                        process_record_failure(i);
-                    }
-
-                    process_restart(i);
+                    handle_app_failure(i, HOOK_EVENT_APP_CRASH, "has crashed");
                 }
                 else if(heartbeat_is_timeout(i))
                 {
-                    Application_t *app = &apps_get_array()[i];
-
-                    if(!app->failure_reported)
-                    {
-                        app->failure_reported = true;
-                        LOGE("Process %s has not sent a heartbeat in time, restarting", get_app_name(i));
-                        stats_heartbeat_reset_at(i);
-                        hook_trigger(i, HOOK_EVENT_HEARTBEAT_TIMEOUT);
-                        process_record_failure(i);
-                    }
-
-                    process_restart(i);
+                    handle_app_failure(i, HOOK_EVENT_HEARTBEAT_TIMEOUT, "has not sent a heartbeat in time");
                 }
                 else if(filecmd_stop(i))
                 {
                     LOGN("Process %s has stopped by file command", get_app_name(i));
-                    process_kill(i);
-                    hook_trigger(i, HOOK_EVENT_APP_STOP);
+                    action_stop_app(i);
                 }
                 else if(filecmd_restart(i))
                 {
                     LOGN("Process %s has restarted by file command", get_app_name(i));
-                    process_restart(i);
-                    filecmd_remove_restart(i);
+                    action_restart_app(i);
                 }
                 else if(filecmd_resume(i))
                 {
-                    process_resume(i);
-                    filecmd_remove_resume(i);
+                    action_resume_app(i);
                 }
             }
             else
             {
                 if(!filecmd_stop(i) && (filecmd_start(i) || process_is_start_time(i)))
                 {
-                    process_start(i);
-
-                    if(process_is_started(i))
-                    {
-                        LOGN("Process %s has started", get_app_name(i));
-                        stats_started_at(i);
-                        hook_trigger(i, HOOK_EVENT_APP_START);
-                        filecmd_remove_start(i);
-                        filecmd_remove_restart(i);
-                    }
+                    action_start_app(i);
                 }
             }
         }

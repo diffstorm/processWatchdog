@@ -496,7 +496,7 @@ static int test_anti_flap(void)
 
     // Threshold reached: open + cooldown #1.
     process_record_failure(0);
-    AF_CHECK(a->circuit_state == CIRCUIT_OPEN, "circuit should be OPEN (state %d)", a->circuit_state);
+    AF_CHECK(a->circuit_state == CIRCUIT_OPEN, "circuit should be OPEN (state %d)", (int)a->circuit_state);
     AF_CHECK(a->in_cooldown && a->cooldown_count == 1, "cooldown #1 should have started");
     AF_CHECK(!process_cooldown_ack_required(0), "cooldown #1 must not require manual ack yet");
     AF_CHECK(!process_circuit_allows_restart(0), "restart must be blocked during cooldown");

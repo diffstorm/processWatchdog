@@ -194,10 +194,17 @@ void run_command(char *command)
     int i = 0;
     token = strtok(command, " ");
 
-    while(token != NULL)
+    while(token != NULL && i < (int)(sizeof(argv) / sizeof(argv[0])) - 1)
     {
         argv[i++] = token;
         token = strtok(NULL, " ");
+    }
+
+    argv[i] = NULL;
+
+    if(argv[0] == NULL)
+    {
+        return;
     }
 
     execv(argv[0], argv);
@@ -463,23 +470,35 @@ bool parse_int(const char *ptr, int min_val, int max_val, int *result)
     return true;
 }
 
-char *timestamp(char *ts, int len)
+char *format_timestamp(time_t t, char *buf, size_t len, const char *fallback)
 {
-    time_t date;
-    time(&date);
+    if(!buf || len == 0)
+    {
+        return buf;
+    }
+
     struct tm tm_buf;
 
     // localtime_r + NULL guard (a bad time_t must not reach strftime)
-    if(localtime_r(&date, &tm_buf) != NULL)
+    if(t > 0 && localtime_r(&t, &tm_buf) != NULL)
     {
-        strftime(ts, len, "%Y-%m-%d %H:%M:%S", &tm_buf);
+        strftime(buf, len, "%Y-%m-%d %H:%M:%S", &tm_buf);
     }
-    else if(len > 0)
+    else if(fallback != NULL)
     {
-        ts[0] = '\0';
+        snprintf(buf, len, "%s", fallback);
+    }
+    else
+    {
+        buf[0] = '\0';
     }
 
-    return ts;
+    return buf;
+}
+
+char *timestamp(char *ts, int len)
+{
+    return format_timestamp(time(NULL), ts, len > 0 ? (size_t)len : 0, NULL);
 }
 
 char *humansize(uint64_t bytes, char *sz, int len)
@@ -503,8 +522,13 @@ char *humansize(uint64_t bytes, char *sz, int len)
 
 void toLower(char *s)
 {
+    if(!s)
+    {
+        return;
+    }
+
     for(; *s; s++)
     {
-        *s = tolower(*s);
+        *s = (char)tolower((unsigned char)*s);
     }
 }
