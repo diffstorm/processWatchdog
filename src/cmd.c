@@ -29,6 +29,25 @@
 #include <string.h>
 #include <limits.h>
 
+static void copy_bounded_name(char *dst, const char *data, int length)
+{
+    int max_len = length - 1;
+
+    if(max_len > MAX_APP_NAME_LENGTH - 1)
+    {
+        max_len = MAX_APP_NAME_LENGTH - 1;
+    }
+
+    int i = 0;
+
+    for(; i < max_len && data[1 + i] != '\0'; i++)
+    {
+        dst[i] = data[1 + i];
+    }
+
+    dst[i] = '\0';
+}
+
 net_command_t cmd_parse_network(const char *data, int length)
 {
     net_command_t cmd = {0};
@@ -48,7 +67,7 @@ net_command_t cmd_parse_network(const char *data, int length)
         {
             int cnt;
             int n = parse_number(data, length, &cnt);
-            LOGD("Heartbeat command received from pid %d : %s", n, data);
+            LOGD("Heartbeat command received from pid %d : %.*s", n, length, data);
 
             if(0 < n && INT32_MAX > n)
             {
@@ -62,7 +81,7 @@ net_command_t cmd_parse_network(const char *data, int length)
             }
             else
             {
-                LOGE("Invalid pid received, pid %d : %s", n, data);
+                LOGE("Invalid pid received, pid %d : %.*s", n, length, data);
                 cmd.type = NET_CMD_UNKNOWN;
             }
         }
@@ -70,46 +89,41 @@ net_command_t cmd_parse_network(const char *data, int length)
 
         case 'a': // stArt : a<name> e.g. aBot
         {
-            LOGD("Start command received: %s", data);
+            LOGD("Start command received: %.*s", length, data);
             cmd.type = NET_CMD_START;
-            strncpy(cmd.app_name, &data[1], MAX_APP_NAME_LENGTH - 1);
-            cmd.app_name[MAX_APP_NAME_LENGTH - 1] = '\0';
+            copy_bounded_name(cmd.app_name, data, length);
         }
         break;
 
         case 'o': // stOp : o<name> e.g. oBot
         {
-            LOGD("Stop command received: %s", data);
+            LOGD("Stop command received: %.*s", length, data);
             cmd.type = NET_CMD_STOP;
-            strncpy(cmd.app_name, &data[1], MAX_APP_NAME_LENGTH - 1);
-            cmd.app_name[MAX_APP_NAME_LENGTH - 1] = '\0';
+            copy_bounded_name(cmd.app_name, data, length);
         }
         break;
 
         case 'r': // Restart : r<name> e.g. rBot
         {
-            LOGD("Restart command received: %s", data);
+            LOGD("Restart command received: %.*s", length, data);
             cmd.type = NET_CMD_RESTART;
-            strncpy(cmd.app_name, &data[1], MAX_APP_NAME_LENGTH - 1);
-            cmd.app_name[MAX_APP_NAME_LENGTH - 1] = '\0';
+            copy_bounded_name(cmd.app_name, data, length);
         }
         break;
 
         case 's': // Status : s<name> e.g. sBot
         {
-            LOGD("Status command received: %s", data);
+            LOGD("Status command received: %.*s", length, data);
             cmd.type = NET_CMD_STATUS;
-            strncpy(cmd.app_name, &data[1], MAX_APP_NAME_LENGTH - 1);
-            cmd.app_name[MAX_APP_NAME_LENGTH - 1] = '\0';
+            copy_bounded_name(cmd.app_name, data, length);
         }
         break;
 
         case 'k': // resume (manual cooldown ack) : k<name> e.g. kBot
         {
-            LOGD("Resume command received: %s", data);
+            LOGD("Resume command received: %.*s", length, data);
             cmd.type = NET_CMD_RESUME;
-            strncpy(cmd.app_name, &data[1], MAX_APP_NAME_LENGTH - 1);
-            cmd.app_name[MAX_APP_NAME_LENGTH - 1] = '\0';
+            copy_bounded_name(cmd.app_name, data, length);
         }
         break;
 
@@ -128,7 +142,7 @@ net_command_t cmd_parse_network(const char *data, int length)
 
             for(int i = 0; i < safe_length; i++)
             {
-                snprintf(&hexStr[i * 3], sizeof(hexStr) - (i * 3), "%02X ", data[i]);
+                snprintf(&hexStr[i * 3], sizeof(hexStr) - (i * 3), "%02X ", (unsigned char)data[i]);
             }
 
             char printableStr[max_bytes + 1];
